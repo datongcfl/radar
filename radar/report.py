@@ -50,36 +50,44 @@ def render_audit_html(pack, sources, coverage, state):
     if prop_cnt:
         bias_notes.append("含 %d 条专有许可来源（不可直接代码复用）" % prop_cnt)
 
-    unit_cards = []
+    unit_rows_mod = []
+    unit_rows_sub = []
     for u in units:
         lvl = u.get("level", "none")
         if lvl not in _LEVEL_LABEL:
             lvl = "none"
         sids = u.get("sources") or []
-        single_badge = '<span class="pill warn">单源待印证</span>' if u.get("single_source") else ""
-        src_str = ", ".join(_esc(x) for x in sids) if sids else "暂无覆盖来源"
-        unit_cards.append(
-            '<button type="button" class="unit-card lvl-%s" data-unit="%s">'
-            '<div class="unit-top"><span class="mono muted">%s · %s</span>'
-            '<span class="lvl-pill lvl-%s">%s</span></div>'
-            '<div class="unit-name">%s</div>'
-            '<div class="unit-meta"><span>%d 来源 · %d 独立域</span>%s</div>'
-            '<div class="unit-srcs mono muted">%s</div>'
+        is_single = bool(u.get("single_source"))
+        dot_cls = "warn" if (is_single or lvl == "none") else "ok-dim"
+        single_txt = " · 单源" if is_single else ""
+        src_str = " ".join(_esc(x) for x in sids[:4]) + (" +%d" % (len(sids) - 4) if len(sids) > 4 else "")
+        if not sids:
+            src_str = "—"
+        row_html = (
+            '<button type="button" class="unit-row" data-unit="%s">'
+            '<span class="dot %s" title="%s"></span>'
+            '<span class="mono unit-id">%s</span>'
+            '<span class="unit-name">%s</span>'
+            '<span class="unit-stat mono">%d源 / %d域%s</span>'
+            '<span class="unit-srcs mono">%s</span>'
             '</button>' % (
-                _esc(lvl),
                 _esc(u.get("id")),
+                dot_cls,
+                _esc(_LEVEL_LABEL[lvl]),
                 _esc(u.get("id")),
-                "子系统" if u.get("kind") == "subsystem" else "模块",
-                _esc(lvl),
-                _esc(lvl.upper()),
                 _esc(u.get("name")),
                 int(u.get("source_count") or 0),
                 int(u.get("independent_count") or 0),
-                single_badge,
+                single_txt,
                 src_str,
             )
         )
+        if u.get("kind") == "subsystem":
+            unit_rows_sub.append(row_html)
+        else:
+            unit_rows_mod.append(row_html)
 
+    _lic_zh = {"clear": "可复用", "proprietary": "专有不可复用", "needs_review": "待复核"}
     source_cards = []
     for s in sources:
         lvl = level_for_source(s)
@@ -96,49 +104,53 @@ def render_audit_html(pack, sources, coverage, state):
             for q in (s.get("quotes") or [])[:2] if str(q).strip()
         )
         qv = s.get("quote_verified", "unknown")
-        qv_by = s.get("quote_verified_by") or ""
-        qv_badge = (
-            '<span class="pill ok">原文已核验 (%s)</span>' % _esc(qv_by or "web")
-            if qv == "true" else
-            ('<span class="pill err">引文不匹配</span>' if qv == "false" else '<span class="pill">待核验</span>')
-        )
+        qv_text = "已核验" if qv == "true" else ("引文不匹配" if qv == "false" else "待核验")
         lic_status = s.get("license_status") or "needs_review"
-        lic_cls = "ok" if lic_status == "clear" else ("err" if lic_status == "proprietary" else "warn")
-        lic_html = '<span class="pill %s">%s (%s)</span>' % (
-            lic_cls, _esc(s.get("license") or "unknown"), _esc(lic_status)
-        )
+        lic_label = _lic_zh.get(lic_status, lic_status)
+        lic_text = "%s（%s）" % (_esc(s.get("license") or "未知"), _esc(lic_label))
+        needs_attn = (qv != "true") or (lic_status != "clear")
+        dot_cls = "err" if (qv == "false" or lic_status == "proprietary") else ("warn" if needs_attn else "ok-dim")
         lim = s.get("limitations") or ""
         lim_text = "; ".join(str(x) for x in lim) if isinstance(lim, list) else str(lim)
         lim_html = '<div class="src-lim">边界：%s</div>' % _esc(lim_text) if lim_text else ""
         source_cards.append(
-            '<article class="src-card" data-covers="%s">'
+            '<article class="src-item" data-covers="%s">'
             '<div class="src-head">'
-            '<div class="src-left"><span class="mono accent">%s</span>%s</div>'
-            '<div class="src-badges"><span class="lvl-pill lvl-%s">%s</span>%s%s</div>'
+            '<div class="src-left"><span class="dot %s" title="%s"></span><span class="mono src-id">%s</span>%s</div>'
+            '<div class="src-meta">%s · %s · %s</div>'
             '</div>'
             '%s'
-            '<div class="src-foot"><span class="mono muted">覆盖：%s</span>'
+            '<div class="src-foot"><span class="mono muted">覆盖 %s</span>'
             '<span class="muted">%s · %s</span></div>'
             '%s'
             '</article>' % (
                 covers_attr,
+                dot_cls,
+                _esc(_LEVEL_LABEL[lvl]),
                 _esc(s.get("id")),
                 title_html,
-                _esc(lvl),
-                _esc(lvl.upper()),
-                qv_badge,
-                lic_html,
+                _esc(_LEVEL_LABEL[lvl]),
+                qv_text,
+                lic_text,
                 quotes_html,
                 _esc(", ".join(s.get("covers") or []) or "-"),
                 _esc(s.get("platform") or "web"),
-                _esc(s.get("access_status") or "public"),
+                _esc("公开" if (s.get("access_status") or "public") == "public" else s.get("access_status")),
                 lim_html,
             )
         )
 
-    warnings_html = "".join(
-        '<div class="alert">%s</div>' % _esc(w) for w in bias_notes
-    )
+    stat_parts = []
+    for key, label in [("strong", "强证"), ("evidence", "证据"), ("mention", "提及"), ("none", "空白")]:
+        val = int(summary.get(key) or 0)
+        if val > 0:
+            stat_parts.append(
+                '<span class="stat-chip"><span class="dot lvl-%s"></span>%s <strong class="mono">%d</strong></span>'
+                % (key, label, val)
+            )
+    stat_parts.append('<span class="stat-chip">来源 <strong class="mono">%d</strong></span>' % len(sources))
+    if bias_notes:
+        stat_parts.append('<span class="stat-note">%s</span>' % _esc(" · ".join(bias_notes)))
 
     return """<!doctype html>
 <html lang="zh-CN">
@@ -147,94 +159,88 @@ def render_audit_html(pack, sources, coverage, state):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>%s · Radar Audit</title>
 <style>
-:root{--bg:#09090b;--card:#111114;--subtle:rgba(255,255,255,.04);--border:rgba(255,255,255,.10);--text:#fafafa;--muted:#a1a1aa;--dim:#71717a;--strong:#f59e0b;--evidence:#34d399;--mention:#38bdf8;--none:#ef4444;}
-html.light{--bg:#fafaf9;--card:#ffffff;--subtle:rgba(9,9,11,.04);--border:rgba(9,9,11,.12);--text:#09090b;--muted:#52525b;--dim:#71717a;}
+:root{--bg:#09090b;--surface:#111114;--hover:rgba(255,255,255,.035);--border:rgba(255,255,255,.08);--border-strong:rgba(255,255,255,.18);--text:#f4f4f5;--muted:#a1a1aa;--dim:#71717a;--strong:#f59e0b;--evidence:#34d399;--mention:#38bdf8;--none:#ef4444;}
+html.light{--bg:#fafaf9;--surface:#ffffff;--hover:rgba(9,9,11,.035);--border:rgba(9,9,11,.09);--border-strong:rgba(9,9,11,.22);--text:#09090b;--muted:#52525b;--dim:#71717a;}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Inter","PingFang SC","Microsoft YaHei",sans-serif;font-size:13.5px;line-height:1.55;-webkit-font-smoothing:antialiased;}
-.wrap{max-width:1080px;margin:0 auto;padding:28px 20px 56px;}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Inter","PingFang SC","Microsoft YaHei",sans-serif;font-size:13px;line-height:1.55;-webkit-font-smoothing:antialiased;}
+.wrap{max-width:1040px;margin:0 auto;padding:32px 24px 72px;}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
-.muted{color:var(--muted);} .accent{color:var(--evidence);font-weight:600;}
-header{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap;padding-bottom:18px;border-bottom:1px solid var(--border);}
-h1{margin:0 0 4px;font-size:21px;font-weight:700;letter-spacing:-.02em;}
-.sub{font-size:12px;color:var(--muted);display:flex;gap:10px;flex-wrap:wrap;align-items:center;}
-.btn{background:var(--card);border:1px solid var(--border);color:var(--text);padding:6px 12px;border-radius:8px;font-size:12px;cursor:pointer;}
-.btn:hover{border-color:var(--muted);}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:18px 0;}
-.kpi{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px;}
-.kpi-num{font-size:24px;font-weight:700;line-height:1.2;margin-top:4px;}
-.alerts{display:flex;flex-direction:column;gap:6px;margin-bottom:16px;}
-.alert{padding:9px 12px;border-radius:8px;border:1px solid rgba(245,158,11,.35);background:rgba(245,158,11,.08);color:var(--strong);font-size:12px;}
-.sec-head{display:flex;justify-content:space-between;align-items:center;margin:22px 0 10px;gap:10px;}
-h2{margin:0;font-size:14.5px;font-weight:600;}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px;}
-.unit-card{text-align:left;background:var(--card);border:1px solid var(--border);border-left:3px solid var(--dim);border-radius:10px;padding:11px 12px;color:inherit;cursor:pointer;transition:border-color .15s;}
-.unit-card:hover,.unit-card.active{border-color:var(--text);}
-.unit-card.lvl-strong{border-left-color:var(--strong);} .unit-card.lvl-evidence{border-left-color:var(--evidence);} .unit-card.lvl-mention{border-left-color:var(--mention);} .unit-card.lvl-none{border-left-color:var(--none);}
-.unit-top{display:flex;justify-content:space-between;align-items:center;font-size:11px;margin-bottom:5px;}
-.unit-name{font-size:13.5px;font-weight:600;margin-bottom:5px;}
-.unit-meta{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:11px;color:var(--muted);}
-.unit-srcs{font-size:10.5px;margin-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-.lvl-pill{padding:1px 7px;border-radius:5px;font:600 10px ui-monospace,monospace;}
-.lvl-pill.lvl-strong{background:rgba(245,158,11,.15);color:var(--strong);}
-.lvl-pill.lvl-evidence{background:rgba(52,211,153,.15);color:var(--evidence);}
-.lvl-pill.lvl-mention{background:rgba(56,189,248,.15);color:var(--mention);}
-.lvl-pill.lvl-none{background:rgba(239,68,68,.15);color:var(--none);}
-.pill{display:inline-block;padding:1px 7px;border-radius:5px;font-size:10.5px;border:1px solid var(--border);background:var(--subtle);color:var(--muted);}
-.pill.ok{color:var(--evidence);border-color:rgba(52,211,153,.35);} .pill.warn{color:var(--strong);border-color:rgba(245,158,11,.35);} .pill.err{color:var(--none);border-color:rgba(239,68,68,.35);}
-.src-list{display:flex;flex-direction:column;gap:9px;}
-.src-card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px;}
-.src-card.hidden{display:none;}
-.src-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;}
+.muted{color:var(--muted);}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;padding-bottom:16px;border-bottom:1px solid var(--border);}
+h1{margin:0 0 6px;font-size:20px;font-weight:600;letter-spacing:-.02em;}
+.sub{font-size:12px;color:var(--dim);display:flex;gap:12px;flex-wrap:wrap;align-items:center;}
+.btn{background:transparent;border:1px solid var(--border);color:var(--muted);padding:5px 11px;border-radius:6px;font-size:12px;cursor:pointer;transition:all .15s;}
+.btn:hover{border-color:var(--border-strong);color:var(--text);}
+.telemetry{display:flex;flex-wrap:wrap;align-items:center;gap:16px;padding:12px 0;border-bottom:1px solid var(--border);font-size:12px;color:var(--muted);}
+.stat-chip{display:inline-flex;align-items:center;gap:6px;}
+.stat-chip strong{color:var(--text);font-weight:600;}
+.stat-note{color:var(--strong);font-size:11.5px;margin-left:auto;}
+.dot{width:6px;height:6px;border-radius:50%%;display:inline-block;flex-shrink:0;background:var(--dim);}
+.dot.ok-dim{background:rgba(161,161,170,.35);} .dot.warn{background:var(--strong);} .dot.err{background:var(--none);}
+.dot.lvl-strong{background:var(--strong);} .dot.lvl-evidence{background:var(--evidence);} .dot.lvl-mention{background:var(--mention);} .dot.lvl-none{background:var(--none);}
+.sec-head{display:flex;justify-content:space-between;align-items:baseline;margin:28px 0 12px;gap:10px;}
+h2{margin:0;font-size:13px;font-weight:600;color:var(--text);letter-spacing:.01em;}
+.matrix-cols{display:grid;grid-template-columns:1fr 1fr;gap:24px;}
+@media(max-width:780px){.matrix-cols{grid-template-columns:1fr;}}
+.col-label{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em;padding-bottom:6px;border-bottom:1px solid var(--border);}
+.unit-table{display:flex;flex-direction:column;}
+.unit-row{width:100%%;display:grid;grid-template-columns:10px 44px 1fr auto auto;align-items:center;gap:10px;padding:9px 8px;background:transparent;border:0;border-bottom:1px solid var(--border);color:inherit;text-align:left;cursor:pointer;transition:background .12s;}
+.unit-row:hover{background:var(--hover);}
+.unit-row.active{background:var(--hover);box-shadow:inset 2px 0 0 var(--text);}
+.unit-id{font-size:11.5px;color:var(--dim);}
+.unit-name{font-size:13px;font-weight:500;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.unit-stat{font-size:11px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums;}
+.unit-srcs{font-size:11px;color:var(--dim);white-space:nowrap;}
+.src-list{display:flex;flex-direction:column;border-top:1px solid var(--border);}
+.src-item{padding:18px 4px;border-bottom:1px solid var(--border);}
+.src-item.hidden{display:none;}
+.src-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;}
 .src-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
-.src-badges{display:flex;gap:5px;flex-wrap:wrap;align-items:center;}
-.src-link,.src-title{color:var(--text);font-weight:600;text-decoration:none;}
+.src-id{font-size:11.5px;color:var(--dim);}
+.src-meta{font-size:11.5px;color:var(--muted);}
+.src-link,.src-title{color:var(--text);font-weight:500;text-decoration:none;}
 .src-link:hover{text-decoration:underline;color:var(--mention);}
-.quote{margin:8px 0;padding:7px 10px;border-left:2px solid var(--mention);background:var(--subtle);border-radius:0 6px 6px 0;font-size:12px;color:var(--muted);}
-.src-foot{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:11.5px;margin-top:6px;}
-.src-lim{font-size:11.5px;color:var(--muted);margin-top:4px;}
+.quote{margin:10px 0 8px 14px;padding:2px 0 2px 12px;border-left:1px solid var(--border-strong);font-size:12.5px;color:var(--muted);}
+.src-foot{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--dim);margin-top:10px;padding-left:14px;}
+.src-lim{font-size:11px;color:var(--dim);margin-top:6px;padding-left:14px;}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <div>
-      <h1>%s · 商业与证据审计体检单</h1>
+      <h1>%s</h1>
       <div class="sub">
-        <span class="mono">pack: %s</span>
-        <span class="pill ok">%s</span>
+        <span class="mono">%s</span>
+        <span>%s</span>
         %s
         %s
       </div>
     </div>
-    <button type="button" class="btn" id="themeBtn">浅色 / 暗夜切换</button>
+    <button type="button" class="btn" id="themeBtn">切换主题</button>
   </header>
 
-  <section class="kpis">
-    <div class="kpi"><div class="mono muted" style="font-size:11px;">STRONG · 强证</div><div class="kpi-num" style="color:var(--strong);">%d</div></div>
-    <div class="kpi"><div class="mono muted" style="font-size:11px;">EVIDENCE · 证据</div><div class="kpi-num" style="color:var(--evidence);">%d</div></div>
-    <div class="kpi"><div class="mono muted" style="font-size:11px;">MENTION · 提及</div><div class="kpi-num" style="color:var(--mention);">%d</div></div>
-    <div class="kpi"><div class="mono muted" style="font-size:11px;">NONE · 空白</div><div class="kpi-num" style="color:var(--none);">%d</div></div>
-    <div class="kpi"><div class="mono muted" style="font-size:11px;">TOTAL SOURCES</div><div class="kpi-num">%d</div></div>
+  <section class="telemetry">%s</section>
+
+  <div class="sec-head">
+    <h2>覆盖矩阵</h2>
+    <button type="button" class="btn" id="resetFilterBtn" style="display:none;">显示全部</button>
+  </div>
+  <section class="matrix-cols" id="unitGrid">
+    <div><div class="col-label mono">管理模块 · Modules</div><div class="unit-table">%s</div></div>
+    <div><div class="col-label mono">子系统 · Subsystems</div><div class="unit-table">%s</div></div>
   </section>
 
-  %s
-
   <div class="sec-head">
-    <h2>1. Overview · 模块×子系统覆盖矩阵（点击卡片下钻过滤来源）</h2>
-    <button type="button" class="btn" id="resetFilterBtn" style="display:none;">显示全部来源</button>
-  </div>
-  <section class="grid" id="unitGrid">%s</section>
-
-  <div class="sec-head">
-    <h2 id="ledgerHeading">2. Dive · 原始来源与引文账本（%d 条）</h2>
+    <h2 id="ledgerHeading">来源与引文账本（%d）</h2>
   </div>
   <section class="src-list" id="srcList">%s</section>
 </div>
 <script>
 const themeBtn = document.getElementById('themeBtn');
 themeBtn.onclick = () => document.documentElement.classList.toggle('light');
-const unitCards = Array.from(document.querySelectorAll('.unit-card'));
-const srcCards = Array.from(document.querySelectorAll('.src-card'));
+const unitCards = Array.from(document.querySelectorAll('.unit-row'));
+const srcCards = Array.from(document.querySelectorAll('.src-item'));
 const resetBtn = document.getElementById('resetFilterBtn');
 const heading = document.getElementById('ledgerHeading');
 function filterByUnit(uid) {
@@ -248,8 +254,8 @@ function filterByUnit(uid) {
   });
   resetBtn.style.display = uid ? 'inline-block' : 'none';
   heading.textContent = uid
-    ? '2. Dive · 模块 ' + uid + ' 关联来源（' + shown + ' 条）'
-    : '2. Dive · 原始来源与引文账本（' + srcCards.length + ' 条）';
+    ? '来源与引文账本 · ' + uid + '（' + shown + '）'
+    : '来源与引文账本（' + srcCards.length + '）';
 }
 unitCards.forEach(c => c.addEventListener('click', () => {
   const same = c.classList.contains('active');
@@ -266,13 +272,9 @@ resetBtn.addEventListener('click', () => filterByUnit(''));
         _esc(verify_mode),
         ('<span class="mono">v%s</span>' % _esc(radar_ver)) if radar_ver else "",
         ('<span>%s</span>' % _esc(created_at)) if created_at else "",
-        int(summary.get("strong") or 0),
-        int(summary.get("evidence") or 0),
-        int(summary.get("mention") or 0),
-        int(summary.get("none") or 0),
-        len(sources),
-        ('<div class="alerts">%s</div>' % warnings_html) if warnings_html else "",
-        "".join(unit_cards),
+        "".join(stat_parts),
+        "".join(unit_rows_mod),
+        "".join(unit_rows_sub),
         len(sources),
         "".join(source_cards),
     )
