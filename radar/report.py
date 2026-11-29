@@ -1,11 +1,283 @@
 """Markdown/JSONL writers for a radar run."""
 from __future__ import annotations
 
+import html
 import json
 from pathlib import Path
 
 from .coverage import gap_rows
 from .model import level_for_source, write_json
+
+_LEVEL_LABEL = {
+    "strong": "STRONG · 强证",
+    "evidence": "EVIDENCE · 证据",
+    "mention": "MENTION · 提及",
+    "none": "NONE · 空白",
+}
+
+
+def _esc(value):
+    return html.escape(str(value or ""), quote=True)
+
+
+def _safe_http_url(url):
+    raw = str(url or "").strip()
+    return raw if raw.lower().startswith(("http://", "https://")) else ""
+
+
+def render_audit_html(pack, sources, coverage, state):
+    """Render a zero-CDN, single-file shadcn/ui-styled HTML audit report."""
+    summary = coverage.get("summary", {})
+    units = list(coverage.get("modules", [])) + list(coverage.get("subsystems", []))
+    opts = (state or {}).get("options") or {}
+    verify_mode = "联网原文核验" if (opts.get("verify_quotes") or opts.get("web")) else "离线账本审计"
+    created_at = str((state or {}).get("created_at") or "")[:19].replace("T", " ")
+    radar_ver = (state or {}).get("radar_version") or ""
+
+    # Compute platform bias and license warnings without mutating state
+    plat_counts = {}
+    for s in sources:
+        if s.get("status") != "rejected":
+            p = s.get("platform") or "web"
+            plat_counts[p] = plat_counts.get(p, 0) + 1
+    active_total = sum(plat_counts.values())
+    bias_notes = []
+    if active_total >= 3:
+        for p, cnt in sorted(plat_counts.items(), key=lambda x: -x[1]):
+            if cnt / active_total >= 0.9:
+                bias_notes.append("平台偏置：%.0f%% 来源集中于 %s" % (cnt * 100 / active_total, p))
+    prop_cnt = sum(1 for s in sources if s.get("license_status") == "proprietary")
+    if prop_cnt:
+        bias_notes.append("含 %d 条专有许可来源（不可直接代码复用）" % prop_cnt)
+
+    unit_rows_mod = []
+    unit_rows_sub = []
+    for u in units:
+        lvl = u.get("level", "none")
+        if lvl not in _LEVEL_LABEL:
+            lvl = "none"
+        sids = u.get("sources") or []
+        is_single = bool(u.get("single_source"))
+        dot_cls = "warn" if (is_single or lvl == "none") else "ok-dim"
+        single_txt = " · 单源" if is_single else ""
+        src_str = " ".join(_esc(x) for x in sids[:4]) + (" +%d" % (len(sids) - 4) if len(sids) > 4 else "")
+        if not sids:
+            src_str = "—"
+        row_html = (
+            '<button type="button" class="unit-row" data-unit="%s">'
+            '<span class="dot %s" title="%s"></span>'
+            '<span class="mono unit-id">%s</span>'
+            '<span class="unit-name">%s</span>'
+            '<span class="unit-stat mono">%d源 / %d域%s</span>'
+            '<span class="unit-srcs mono">%s</span>'
+            '</button>' % (
+                _esc(u.get("id")),
+                dot_cls,
+                _esc(_LEVEL_LABEL[lvl]),
+                _esc(u.get("id")),
+                _esc(u.get("name")),
+                int(u.get("source_count") or 0),
+                int(u.get("independent_count") or 0),
+                single_txt,
+                src_str,
+            )
+        )
+        if u.get("kind") == "subsystem":
+            unit_rows_sub.append(row_html)
+        else:
+            unit_rows_mod.append(row_html)
+
+    _lic_zh = {"clear": "可复用", "proprietary": "专有不可复用", "needs_review": "待复核"}
+    source_cards = []
+    for s in sources:
+        lvl = level_for_source(s)
+        safe_url = _safe_http_url(s.get("url"))
+        title_text = _esc(s.get("title") or s.get("url") or s.get("id"))
+        title_html = (
+            '<a class="src-link" href="%s" target="_blank" rel="noopener noreferrer">%s ↗</a>'
+            % (_esc(safe_url), title_text)
+            if safe_url else '<span class="src-title">%s</span>' % title_text
+        )
+        covers_attr = " ".join(_esc(c) for c in (s.get("covers") or []))
+        quotes_html = "".join(
+            '<blockquote class="quote">“%s”</blockquote>' % _esc(q)
+            for q in (s.get("quotes") or [])[:2] if str(q).strip()
+        )
+        qv = s.get("quote_verified", "unknown")
+        qv_text = "已核验" if qv == "true" else ("引文不匹配" if qv == "false" else "待核验")
+        lic_status = s.get("license_status") or "needs_review"
+        lic_label = _lic_zh.get(lic_status, lic_status)
+        lic_text = "%s（%s）" % (_esc(s.get("license") or "未知"), _esc(lic_label))
+        needs_attn = (qv != "true") or (lic_status != "clear")
+        dot_cls = "err" if (qv == "false" or lic_status == "proprietary") else ("warn" if needs_attn else "ok-dim")
+        lim = s.get("limitations") or ""
+        lim_text = "; ".join(str(x) for x in lim) if isinstance(lim, list) else str(lim)
+        lim_html = '<div class="src-lim">边界：%s</div>' % _esc(lim_text) if lim_text else ""
+        source_cards.append(
+            '<article class="src-item" data-covers="%s">'
+            '<div class="src-head">'
+            '<div class="src-left"><span class="dot %s" title="%s"></span><span class="mono src-id">%s</span>%s</div>'
+            '<div class="src-meta">%s · %s · %s</div>'
+            '</div>'
+            '%s'
+            '<div class="src-foot"><span class="mono muted">覆盖 %s</span>'
+            '<span class="muted">%s · %s</span></div>'
+            '%s'
+            '</article>' % (
+                covers_attr,
+                dot_cls,
+                _esc(_LEVEL_LABEL[lvl]),
+                _esc(s.get("id")),
+                title_html,
+                _esc(_LEVEL_LABEL[lvl]),
+                qv_text,
+                lic_text,
+                quotes_html,
+                _esc(", ".join(s.get("covers") or []) or "-"),
+                _esc(s.get("platform") or "web"),
+                _esc("公开" if (s.get("access_status") or "public") == "public" else s.get("access_status")),
+                lim_html,
+            )
+        )
+
+    stat_parts = []
+    for key, label in [("strong", "强证"), ("evidence", "证据"), ("mention", "提及"), ("none", "空白")]:
+        val = int(summary.get(key) or 0)
+        if val > 0:
+            stat_parts.append(
+                '<span class="stat-chip"><span class="dot lvl-%s"></span>%s <strong class="mono">%d</strong></span>'
+                % (key, label, val)
+            )
+    stat_parts.append('<span class="stat-chip">来源 <strong class="mono">%d</strong></span>' % len(sources))
+    if bias_notes:
+        stat_parts.append('<span class="stat-note">%s</span>' % _esc(" · ".join(bias_notes)))
+
+    return """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>%s · Radar Audit</title>
+<style>
+:root{--bg:#09090b;--surface:#111114;--hover:rgba(255,255,255,.035);--border:rgba(255,255,255,.08);--border-strong:rgba(255,255,255,.18);--text:#f4f4f5;--muted:#a1a1aa;--dim:#71717a;--strong:#f59e0b;--evidence:#34d399;--mention:#38bdf8;--none:#ef4444;}
+html.light{--bg:#fafaf9;--surface:#ffffff;--hover:rgba(9,9,11,.035);--border:rgba(9,9,11,.09);--border-strong:rgba(9,9,11,.22);--text:#09090b;--muted:#52525b;--dim:#71717a;}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Inter","PingFang SC","Microsoft YaHei",sans-serif;font-size:13px;line-height:1.55;-webkit-font-smoothing:antialiased;}
+.wrap{max-width:1040px;margin:0 auto;padding:32px 24px 72px;}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
+.muted{color:var(--muted);}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;padding-bottom:16px;border-bottom:1px solid var(--border);}
+h1{margin:0 0 6px;font-size:20px;font-weight:600;letter-spacing:-.02em;}
+.sub{font-size:12px;color:var(--dim);display:flex;gap:12px;flex-wrap:wrap;align-items:center;}
+.btn{background:transparent;border:1px solid var(--border);color:var(--muted);padding:5px 11px;border-radius:6px;font-size:12px;cursor:pointer;transition:all .15s;}
+.btn:hover{border-color:var(--border-strong);color:var(--text);}
+.telemetry{display:flex;flex-wrap:wrap;align-items:center;gap:16px;padding:12px 0;border-bottom:1px solid var(--border);font-size:12px;color:var(--muted);}
+.stat-chip{display:inline-flex;align-items:center;gap:6px;}
+.stat-chip strong{color:var(--text);font-weight:600;}
+.stat-note{color:var(--strong);font-size:11.5px;margin-left:auto;}
+.dot{width:6px;height:6px;border-radius:50%%;display:inline-block;flex-shrink:0;background:var(--dim);}
+.dot.ok-dim{background:rgba(161,161,170,.35);} .dot.warn{background:var(--strong);} .dot.err{background:var(--none);}
+.dot.lvl-strong{background:var(--strong);} .dot.lvl-evidence{background:var(--evidence);} .dot.lvl-mention{background:var(--mention);} .dot.lvl-none{background:var(--none);}
+.sec-head{display:flex;justify-content:space-between;align-items:baseline;margin:28px 0 12px;gap:10px;}
+h2{margin:0;font-size:13px;font-weight:600;color:var(--text);letter-spacing:.01em;}
+.matrix-cols{display:grid;grid-template-columns:1fr 1fr;gap:24px;}
+@media(max-width:780px){.matrix-cols{grid-template-columns:1fr;}}
+.col-label{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em;padding-bottom:6px;border-bottom:1px solid var(--border);}
+.unit-table{display:flex;flex-direction:column;}
+.unit-row{width:100%%;display:grid;grid-template-columns:10px 44px 1fr auto auto;align-items:center;gap:10px;padding:9px 8px;background:transparent;border:0;border-bottom:1px solid var(--border);color:inherit;text-align:left;cursor:pointer;transition:background .12s;}
+.unit-row:hover{background:var(--hover);}
+.unit-row.active{background:var(--hover);box-shadow:inset 2px 0 0 var(--text);}
+.unit-id{font-size:11.5px;color:var(--dim);}
+.unit-name{font-size:13px;font-weight:500;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.unit-stat{font-size:11px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums;}
+.unit-srcs{font-size:11px;color:var(--dim);white-space:nowrap;}
+.src-list{display:flex;flex-direction:column;border-top:1px solid var(--border);}
+.src-item{padding:18px 4px;border-bottom:1px solid var(--border);}
+.src-item.hidden{display:none;}
+.src-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;}
+.src-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.src-id{font-size:11.5px;color:var(--dim);}
+.src-meta{font-size:11.5px;color:var(--muted);}
+.src-link,.src-title{color:var(--text);font-weight:500;text-decoration:none;}
+.src-link:hover{text-decoration:underline;color:var(--mention);}
+.quote{margin:10px 0 8px 14px;padding:2px 0 2px 12px;border-left:1px solid var(--border-strong);font-size:12.5px;color:var(--muted);}
+.src-foot{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--dim);margin-top:10px;padding-left:14px;}
+.src-lim{font-size:11px;color:var(--dim);margin-top:6px;padding-left:14px;}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>%s</h1>
+      <div class="sub">
+        <span class="mono">%s</span>
+        <span>%s</span>
+        %s
+        %s
+      </div>
+    </div>
+    <button type="button" class="btn" id="themeBtn">切换主题</button>
+  </header>
+
+  <section class="telemetry">%s</section>
+
+  <div class="sec-head">
+    <h2>覆盖矩阵</h2>
+    <button type="button" class="btn" id="resetFilterBtn" style="display:none;">显示全部</button>
+  </div>
+  <section class="matrix-cols" id="unitGrid">
+    <div><div class="col-label mono">管理模块 · Modules</div><div class="unit-table">%s</div></div>
+    <div><div class="col-label mono">子系统 · Subsystems</div><div class="unit-table">%s</div></div>
+  </section>
+
+  <div class="sec-head">
+    <h2 id="ledgerHeading">来源与引文账本（%d）</h2>
+  </div>
+  <section class="src-list" id="srcList">%s</section>
+</div>
+<script>
+const themeBtn = document.getElementById('themeBtn');
+themeBtn.onclick = () => document.documentElement.classList.toggle('light');
+const unitCards = Array.from(document.querySelectorAll('.unit-row'));
+const srcCards = Array.from(document.querySelectorAll('.src-item'));
+const resetBtn = document.getElementById('resetFilterBtn');
+const heading = document.getElementById('ledgerHeading');
+function filterByUnit(uid) {
+  let shown = 0;
+  unitCards.forEach(c => c.classList.toggle('active', !!uid && c.dataset.unit === uid));
+  srcCards.forEach(card => {
+    const covers = (card.dataset.covers || '').split(/\\s+/);
+    const hit = !uid || covers.includes(uid);
+    card.classList.toggle('hidden', !hit);
+    if (hit) shown++;
+  });
+  resetBtn.style.display = uid ? 'inline-block' : 'none';
+  heading.textContent = uid
+    ? '来源与引文账本 · ' + uid + '（' + shown + '）'
+    : '来源与引文账本（' + srcCards.length + '）';
+}
+unitCards.forEach(c => c.addEventListener('click', () => {
+  const same = c.classList.contains('active');
+  filterByUnit(same ? '' : c.dataset.unit);
+}));
+resetBtn.addEventListener('click', () => filterByUnit(''));
+</script>
+</body>
+</html>
+""" % (
+        _esc(pack.get("title") or pack.get("pack")),
+        _esc(pack.get("title") or pack.get("pack")),
+        _esc(pack.get("pack")),
+        _esc(verify_mode),
+        ('<span class="mono">v%s</span>' % _esc(radar_ver)) if radar_ver else "",
+        ('<span>%s</span>' % _esc(created_at)) if created_at else "",
+        "".join(stat_parts),
+        "".join(unit_rows_mod),
+        "".join(unit_rows_sub),
+        len(sources),
+        "".join(source_cards),
+    )
 
 
 def _md(text):
@@ -230,3 +502,4 @@ def write_run(out_dir, pack, sources, coverage, state):
     (out / "coverage.md").write_text(render_coverage(pack, sources, coverage), encoding="utf-8")
     (out / "gaps.md").write_text(render_gaps(pack, coverage), encoding="utf-8")
     (out / "report.md").write_text(render_report(pack, sources, coverage, state), encoding="utf-8")
+    (out / "audit.html").write_text(render_audit_html(pack, sources, coverage, state), encoding="utf-8")

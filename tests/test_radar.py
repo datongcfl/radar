@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from radar.coverage import compute_coverage, gap_rows
-from radar.report import render_gaps, render_report
+from radar.report import render_audit_html, render_gaps, render_report
 from radar.state import compare_sources, render_changes
 from radar.adapters import parse_gitee_items, gitee_search, github_search, collect_github, collect_gitee
 from radar.draft import draft_seeds_from_urls
@@ -327,6 +327,22 @@ class TestCoverage(unittest.TestCase):
         text = render_report(pack, [low], cov, state)
         self.assertIn("低星但高覆盖", text)
         self.assertIn("覆盖 2 格", text)
+
+    def test_render_audit_html_escapes_xss_and_blocks_js_urls(self):
+        pack = {
+            "pack": "xss-test", "title": '<script>alert("t")</script>', "version": "0.1.0",
+            "modules": [{"id": "M01", "name": '<img src=x onerror=alert(1)>'}],
+            "subsystems": [],
+        }
+        bad = src("BAD-1", ["M01"], quotes=['<script>alert("q")</script>'])
+        bad["title"] = '<script>alert("src")</script>'
+        bad["url"] = "javascript:alert(1)"
+        cov = compute_coverage(pack, [bad])
+        html_doc = render_audit_html(pack, [bad], cov, {"radar_version": "1.7.0", "options": {}})
+        self.assertNotIn("<script>alert", html_doc)
+        self.assertIn("&lt;script&gt;alert", html_doc)
+        self.assertNotIn('href="javascript:', html_doc)
+        self.assertNotIn("cdn.", html_doc.lower())
 
 
 class TestClaims(unittest.TestCase):
@@ -709,8 +725,11 @@ class TestCLI(unittest.TestCase):
                             "--seeds", str(SEEDS), "--title", "测试", "--out", str(out1)],
                            cwd=ROOT, check=True, capture_output=True, text=True)
             for name in ["sources.jsonl", "coverage.json", "toc.md", "coverage.md",
-                         "gaps.md", "report.md", "state.json"]:
+                         "gaps.md", "report.md", "audit.html", "state.json"]:
                 self.assertTrue((out1 / name).exists(), name)
+            audit_html = (out1 / "audit.html").read_text(encoding="utf-8")
+            self.assertNotIn("cdn.", audit_html.lower())
+            self.assertNotIn("<script src=", audit_html.lower())
 
             data = json.loads(SEEDS.read_text(encoding="utf-8"))
             data["sources"] = [s for s in data["sources"] if s["id"] != "SRC-013"]
