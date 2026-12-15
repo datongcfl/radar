@@ -6,6 +6,7 @@ import re
 import socket
 import subprocess
 import tempfile
+import unicodedata
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -314,8 +315,98 @@ def _strip_markdown(text):
     return re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
 
 
+# Symbols that change what a number means. Everything else is layout.
+_NUM_PREFIX = set("+-−±<>≤≥=≈~")
+_NUM_SUFFIX = set("%‰‱°")
+_NUM_INNER = set(".,:/'×^") | _NUM_PREFIX | _NUM_SUFFIX
+_BOUNDARY = " "
+_SENTENCE_BREAK = set("。！？；，、）（)(][")
+
+
+def _is_currency(ch):
+    return unicodedata.category(ch) == "Sc"
+
+
 def _norm(text):
-    return re.sub(r"[\W_]+", "", _strip_markdown(text).lower())
+    """Drop punctuation/whitespace, but keep what changes a number.
+
+    Quotes must be original sentences, so "1.5" is not "15", "-5%" is not
+    "+5%", "5%" is not "5‰", "<5" is not ">5", "$5" is not "€5" and ".5" is
+    not "5". Whitespace around those symbols is still ignored.
+    """
+    # NFKC folds full-width forms (－ ％ ＋ ５) into their ASCII twins.
+    t = unicodedata.normalize("NFKC", _strip_markdown(text)).lower()
+    t = re.sub(r"[‐‑‒–—−]", "-", t)
+
+    def lead(solid):
+        """Unit/currency symbols that belong to the number before the run."""
+        n = 0
+        while n < len(solid) and (solid[n] in _NUM_SUFFIX or _is_currency(solid[n])):
+            n += 1
+        return solid[:n], solid[n:]
+
+    def trail(solid, run, before):
+        """Sign/comparison/currency (or a leading decimal point) for the number after."""
+        if solid.endswith(".") and run.endswith("."):
+            return "."
+        n = len(solid)
+        while n and (solid[n - 1] in _NUM_PREFIX or _is_currency(solid[n - 1])):
+            n -= 1
+        kept = solid[n:].replace("−", "-")
+        if kept == "-" and run == "-" and before.isascii() and before.isalnum():
+            return ""                # "top-5": hyphen glued to a latin word
+        return kept
+
+    def repl(m):
+        run = m.group()
+        before = t[m.start() - 1] if m.start() else ""
+        after = t[m.end()] if m.end() < len(t) else ""
+        solid = re.sub(r"\s+", "", run)
+        if before.isdigit() and after.isdigit():
+            if solid == run and not (set(run) & _SENTENCE_BREAK):
+                # Tight run inside one number or expression: 1.5, 16:9, 3-5, 5%-10%.
+                kept = "".join(c for c in solid if c in _NUM_INNER or _is_currency(c))
+                return kept or _BOUNDARY
+            if solid and set(solid) <= {"-", "~"}:
+                return solid[0]      # a spaced range ("3 - 5 years") is one expression
+            # Two separate numbers ("5%。2025", "1. 5 items").
+            head, rest = lead(solid)
+            return head + _BOUNDARY + trail(rest, run, "")
+        keep = ""
+        rest = solid
+        if before.isdigit():
+            keep, rest = lead(solid)
+        if after.isdigit():
+            keep += trail(rest, run, before)
+        return keep
+
+    return re.sub(r"[\W_]+", repl, t)
+
+
+def _contains(page, quote):
+    """Substring match that refuses to cut a number in half.
+
+    After _norm() every remaining non-alphanumeric character is part of a
+    number (or a neutral boundary between two numbers), so a quote edge that
+    lands on a digit must not have more number right next to it on the page.
+    """
+    if not quote or not any(c.isalnum() for c in quote):
+        return False
+
+    def more_number(ch):
+        return bool(ch) and ch != _BOUNDARY and (ch.isdigit() or not ch.isalnum())
+
+    start = page.find(quote)
+    while start != -1:
+        end = start + len(quote)
+        before = page[start - 1] if start else ""
+        after = page[end] if end < len(page) else ""
+        head_cut = (quote[0].isdigit() or not quote[0].isalnum()) and more_number(before)
+        tail_cut = (quote[-1].isdigit() or not quote[-1].isalnum()) and more_number(after)
+        if not head_cut and not tail_cut:
+            return True
+        start = page.find(quote, start + 1)
+    return False
 
 
 def verify_quotes(quotes, text, truncated=False):
@@ -324,7 +415,7 @@ def verify_quotes(quotes, text, truncated=False):
     if not quotes:
         return "unknown"
     page = _norm(text)
-    if all(_norm(q) in page for q in quotes):
+    if all(_contains(page, _norm(q)) for q in quotes):
         return "true"
     if truncated:
         return "unknown"
@@ -343,9 +434,12 @@ def apply_web(source, page, status=200):
         out["title"] = page["title"]
     old = [q for q in (out.get("quotes") or []) if q and str(q).strip()]
     extracted = page.get("quotes", [])
-    out["quotes"] = list(dict.fromkeys(old + extracted))[:5]
-    page_text = " ".join([page.get("title", ""), page.get("description", ""),
-                          page.get("text", "")])
+    # Curated quotes are kept exactly as given (content, order, count).
+    # Candidates are only filled in when the source has no quote yet.
+    out["quotes"] = list(old) if old else list(dict.fromkeys(extracted))[:5]
+    # Same scope as verify.source_text(): body text only. A sentence that only
+    # appears in <title> or meta description is not body evidence.
+    page_text = page.get("text", "")
     if old:
         out["quote_verified"] = verify_quotes(
             old, page_text, truncated=bool(page.get("truncated", False)))
