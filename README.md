@@ -135,6 +135,10 @@ GITEE_TOKEN=...  python3 -m radar run ... --gitee  --limit 3 --max-queries 3
 # 可选：forward snowballing（GitHub forks）
 GITHUB_TOKEN=... python3 -m radar run ... --snowball --snowball-per-source 2 --snowball-max 5
 
+# 可选：本机走 fake-ip 代理（Clash/Mihomo/sing-box TUN，域名都解析到 198.18.x）时，
+# 联网抓取会报“拒绝解析到私网/回环/保留地址”。确认是自己的代理后再放行，默认不放：
+RADAR_ALLOW_FAKE_IP=1 python3 -m radar run ... --web --verify-quotes
+
 # 可选：抓 URL 的 ETag/content_hash（网络）
 python3 -m radar run ... --fetch --fetch-limit 5
 

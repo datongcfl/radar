@@ -1350,5 +1350,68 @@ class TestEvidenceIntegrity(unittest.TestCase):
             self.assertEqual(verify_quotes([quote], body), "true", (quote, body))
 
 
+class TestFakeIpOptIn(unittest.TestCase):
+    def _dns(self, addr):
+        return mock.patch("radar.web.socket.getaddrinfo",
+                          return_value=[(2, 1, 6, "", (addr, 443))])
+
+    def test_fake_ip_blocked_by_default_with_hint(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RADAR_ALLOW_FAKE_IP", None)
+            with self._dns("198.18.55.43"):
+                err = validate_public_url("https://example.com/x")
+        self.assertIsNotNone(err)
+        self.assertIn("RADAR_ALLOW_FAKE_IP", err)
+
+    def test_fake_ip_allowed_only_when_opted_in(self):
+        with mock.patch.dict(os.environ, {"RADAR_ALLOW_FAKE_IP": "1"}):
+            with self._dns("198.18.55.43"):
+                self.assertIsNone(validate_public_url("https://example.com/x"))
+            with self._dns("198.19.255.254"):
+                self.assertIsNone(validate_public_url("https://example.com/x"))
+
+    def test_opt_in_does_not_open_anything_else(self):
+        with mock.patch.dict(os.environ, {"RADAR_ALLOW_FAKE_IP": "1"}):
+            for addr in ("127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254",
+                         "100.64.0.1", "172.16.0.1", "0.0.0.0"):
+                with self._dns(addr):
+                    self.assertIsNotNone(validate_public_url("https://example.com/x"), addr)
+            # IP literals in the range stay blocked: only DNS answers qualify.
+            self.assertIsNotNone(validate_public_url("http://198.18.0.1/admin"))
+            self.assertIsNotNone(validate_public_url("http://localhost/secret"))
+
+    def test_opt_in_value_must_be_explicit(self):
+        with mock.patch.dict(os.environ, {"RADAR_ALLOW_FAKE_IP": "0"}):
+            with self._dns("198.18.55.43"):
+                self.assertIsNotNone(validate_public_url("https://example.com/x"))
+
+    def _cmd_for(self, addr, env):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen["cmd"] = cmd
+            Path(cmd[cmd.index("-o") + 1]).write_text("hello", encoding="utf-8")
+            return mock.Mock(returncode=0, stdout="200", stderr="")
+
+        from radar.web import safe_curl_fetch
+        with mock.patch.dict(os.environ, env), self._dns(addr), \
+                mock.patch("radar.web.subprocess.run", side_effect=fake_run):
+            text, status, err = safe_curl_fetch("https://example.com/x")
+        self.assertIsNone(err)
+        return seen["cmd"]
+
+    def test_fake_ip_request_goes_through_user_proxy(self):
+        cmd = self._cmd_for("198.18.55.43", {"RADAR_ALLOW_FAKE_IP": "1"})
+        self.assertNotIn("--noproxy", cmd)
+        self.assertNotIn("--resolve", cmd)
+        self.assertEqual(cmd[1], "-q")
+        self.assertNotIn("-L", cmd)
+
+    def test_public_ip_stays_pinned_even_when_opted_in(self):
+        cmd = self._cmd_for("93.184.216.34", {"RADAR_ALLOW_FAKE_IP": "1"})
+        self.assertIn("--noproxy", cmd)
+        self.assertIn("--resolve", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()
