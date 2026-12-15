@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import socket
 import subprocess
@@ -30,6 +31,20 @@ def _is_disallowed_ip(ip_obj):
         or ip_obj.is_unspecified
         or not ip_obj.is_global
     )
+
+
+# Fake-IP proxies (Clash/Mihomo/sing-box TUN) answer every DNS query with an
+# address in 198.18.0.0/15. It is a benchmarking range, not a LAN, but it is
+# still "reserved", so it stays blocked unless the user opts in explicitly.
+FAKE_IP_ENV = "RADAR_ALLOW_FAKE_IP"
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _fake_ip_allowed(ip_obj):
+    """Opt-in only, DNS answers only (never IP literals), this one range only."""
+    if os.environ.get(FAKE_IP_ENV, "").strip().lower() not in ("1", "true", "yes"):
+        return False
+    return isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _FAKE_IP_NET
 
 
 _SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
@@ -89,8 +104,11 @@ def resolve_public_url(url):
             resolved_ip = ipaddress.ip_address(addr)
         except ValueError:
             return None, None, None, None, "解析结果含非法 IP: %s" % addr
-        if _is_disallowed_ip(resolved_ip):
-            return None, None, None, None, "拒绝解析到私网/回环/保留地址的域名: %s -> %s" % (host, addr)
+        if _is_disallowed_ip(resolved_ip) and not _fake_ip_allowed(resolved_ip):
+            hint = ""
+            if isinstance(resolved_ip, ipaddress.IPv4Address) and resolved_ip in _FAKE_IP_NET:
+                hint = "（像是代理的 fake-ip 模式；确认是自己的代理后可设 %s=1 放行该网段）" % FAKE_IP_ENV
+            return None, None, None, None, "拒绝解析到私网/回环/保留地址的域名: %s -> %s%s" % (host, addr, hint)
         if approved_ip is None:
             approved_ip = ("[%s]" % addr) if isinstance(resolved_ip, ipaddress.IPv6Address) else addr
     return normalized_url, approved_ip, host, port, None
@@ -132,14 +150,25 @@ def safe_curl_fetch(url, headers=None, timeout=20, max_bytes=MAX_FETCH_BYTES, ma
         with tempfile.TemporaryDirectory() as tmp:
             hdr = Path(tmp) / "headers.txt"
             body = Path(tmp) / "body.bin"
-            cmd = [
-                "curl", "-q", "-sS", "--noproxy", "*",
+            # A fake-ip answer (opt-in only) is a placeholder handed out by the
+            # user's own proxy: the proxy picks the real target, so pinning the
+            # placeholder or bypassing the proxy would only break the request.
+            via_proxy = False
+            if approved_ip:
+                try:
+                    via_proxy = _fake_ip_allowed(ipaddress.ip_address(approved_ip))
+                except ValueError:
+                    via_proxy = False
+            cmd = ["curl", "-q", "-sS"]
+            if not via_proxy:
+                cmd += ["--noproxy", "*"]
+            cmd += [
                 "--max-time", str(timeout),
                 "-H", "User-Agent: %s" % ua,
                 "--max-filesize", str(max_bytes),
                 "-D", str(hdr), "-o", str(body), "-w", "%{http_code}",
             ]
-            if approved_ip and host and port:
+            if approved_ip and host and port and not via_proxy:
                 cmd += ["--resolve", "%s:%d:%s" % (host, port, approved_ip)]
             for h in active_headers:
                 cmd += ["-H", h]
