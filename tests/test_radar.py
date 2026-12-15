@@ -1175,5 +1175,180 @@ class TestP0SecurityAndEvidenceRegressions(unittest.TestCase):
         self.assertIn("quote_verified", res["changed"][0]["fields"])
 
 
+class TestEvidenceIntegrity(unittest.TestCase):
+    """Regression tests for the 2026-12-16 review (quote verify + claim scoring)."""
+
+    def test_norm_keeps_decimal_point(self):
+        body = "Use 15 seconds for the timeout. " * 20
+        self.assertNotEqual(verify_quotes(["Use 1.5 seconds"], body), "true")
+        self.assertEqual(verify_quotes(["Use 1.5 seconds"], "Use 1.5 seconds here"), "true")
+        self.assertNotEqual(verify_quotes(["about 1,000 users"], "about 1000 users " * 30), "true")
+
+    def test_norm_still_ignores_layout_noise(self):
+        self.assertEqual(verify_quotes(["弱电 工程"], "这是弱电工程报价页面"), "true")
+        self.assertEqual(verify_quotes(["find 57% of WCAG issues"],
+                                       "you can find **57% of\nWCAG issues** automatically"), "true")
+        self.assertEqual(verify_quotes(["Step 3. Next, run it"], "step 3.  next run it"), "true")
+
+    def test_apply_web_keeps_curated_quotes_untouched(self):
+        quotes = ["q%d 弱电工程报价" % i for i in range(6)]
+        source = src("W3", ["M01"], quotes=list(quotes))
+        page = {"title": "T", "description": "", "quotes": ["Skip to main content"],
+                "text": " ".join(quotes) + " Skip to main content"}
+        once = apply_web(source, page)
+        twice = apply_web(once, page)
+        self.assertEqual(once["quotes"], quotes)
+        self.assertEqual(twice["quotes"], quotes)
+        self.assertEqual(once["quote_verified"], "true")
+
+    def test_apply_web_fills_candidates_only_when_empty(self):
+        source = src("W4", ["M01"], quotes=[])
+        out = apply_web(source, {"title": "T", "description": "", "quotes": ["candidate sentence"],
+                                 "text": "candidate sentence " * 40})
+        self.assertEqual(out["quotes"], ["candidate sentence"])
+        self.assertEqual(out["quote_verified"], "unknown")
+
+    def test_apply_web_meta_description_is_not_body_evidence(self):
+        quote = "This sentence only lives in the meta description."
+        source = src("W5", ["M01"], quotes=[quote])
+        page = extract_html("<html><head><title>T</title><meta name='description' content='%s'>"
+                            "</head><body><p>%s</p></body></html>" % (quote, "Unrelated body text. " * 40))
+        out = apply_web(source, page)
+        self.assertNotEqual(out["quote_verified"], "true")
+
+    def _two(self, second_verified):
+        a = src("A", ["M01"]); a["url"] = "https://a.example.com/x"
+        b = src("B", ["M01"]); b["url"] = "https://b.example.com/y"
+        b["quote_verified"] = second_verified
+        return {"A": a, "B": b}
+
+    def test_claim_unverified_second_source_is_single_source(self):
+        claim = {"id": "C1", "statement": "s", "covers": ["M01"], "sources": ["A", "B"]}
+        r = compute_confidence(claim, self._two("false"))
+        self.assertIn("single_source", r["reasons"])
+        self.assertEqual(r["status"], "open")
+        self.assertLessEqual(r["confidence"], 0.55)
+        self.assertEqual(r["counted_sources"], 1)
+
+    def test_claim_two_verified_hosts_still_accepted(self):
+        claim = {"id": "C1", "statement": "s", "covers": ["M01"], "sources": ["A", "B"]}
+        r = compute_confidence(claim, self._two("true"))
+        self.assertEqual(r["reasons"], [])
+        self.assertEqual(r["status"], "accepted")
+
+    def test_claim_same_host_twice_is_single_source(self):
+        by = self._two("true")
+        by["B"]["url"] = "https://a.example.com/other"
+        claim = {"id": "C1", "statement": "s", "covers": ["M01"], "sources": ["A", "B"]}
+        self.assertIn("single_source", compute_confidence(claim, by)["reasons"])
+
+    def test_claim_zero_verified_keeps_040_cap(self):
+        by = self._two("unknown")
+        by["A"]["quote_verified"] = "unknown"
+        claim = {"id": "C1", "statement": "s", "covers": ["M01"], "sources": ["A", "B"]}
+        r = compute_confidence(claim, by)
+        self.assertIn("no_verified_source", r["reasons"])
+        self.assertLessEqual(r["confidence"], 0.40)
+
+    def test_claim_partial_cover_is_not_accepted(self):
+        claim = {"id": "C1", "statement": "s", "covers": ["M01", "M10"], "sources": ["A", "B"]}
+        r = compute_confidence(claim, self._two("true"))
+        self.assertIn("partial_cover", r["reasons"])
+        self.assertEqual(r["uncovered"], ["M10"])
+        self.assertNotEqual(r["status"], "accepted")
+
+    def test_contradiction_rule_survives(self):
+        claim = {"id": "C1", "statement": "s", "covers": ["M01"], "sources": ["A", "B"],
+                 "contradicts": ["C2"]}
+        r = compute_confidence(claim, self._two("true"))
+        self.assertEqual(r["status"], "contested")
+        self.assertLessEqual(r["confidence"], 0.40)
+
+    def test_quote_cannot_cut_a_number_in_half(self):
+        self.assertNotEqual(verify_quotes(["5 seconds"], "wait 1.5 seconds " * 30), "true")
+        self.assertNotEqual(verify_quotes(["wait 1"], "wait 1.5 seconds " * 30), "true")
+        self.assertNotEqual(verify_quotes(["takes 5 seconds"], "takes 15 seconds " * 30), "true")
+        self.assertEqual(verify_quotes(["5 seconds"], "wait 5 seconds then go"), "true")
+        self.assertEqual(verify_quotes(["top-5 results"], "the top 5 results are"), "true")
+
+    def test_sign_before_number_matters(self):
+        self.assertNotEqual(verify_quotes(["变化为+5%"], "本季度变化为-5%。" * 60), "true")
+        self.assertEqual(verify_quotes(["变化为-5%"], "本季度变化为-5%。"), "true")
+
+    def test_punctuation_only_quote_never_verifies(self):
+        self.assertNotEqual(verify_quotes(["..."], "任意正文内容。" * 80), "true")
+        self.assertNotEqual(verify_quotes(["real words", "…"], "real words " * 60), "true")
+
+    def test_rejected_source_cannot_fill_a_cover(self):
+        by = self._two("true")
+        c = src("C", ["M10"], status="rejected"); c["url"] = "https://c.example.com/z"
+        by["C"] = c
+        claim = {"id": "C1", "statement": "s", "covers": ["M01", "M10"], "sources": ["A", "B", "C"]}
+        r = compute_confidence(claim, by)
+        self.assertIn("partial_cover", r["reasons"])
+        self.assertIn("M10", r["uncovered"])
+        self.assertNotEqual(r["status"], "accepted")
+
+    def test_sign_after_latin_word_and_space_matters(self):
+        self.assertNotEqual(verify_quotes(["growth +5%"], "growth -5% this quarter. " * 30), "true")
+        self.assertEqual(verify_quotes(["growth -5%"], "growth -5% this quarter."), "true")
+
+    def test_percent_is_not_permille(self):
+        self.assertNotEqual(verify_quotes(["利率为5%"], "本期利率为5‰。" * 60), "true")
+        self.assertEqual(verify_quotes(["利率为5%"], "本期利率为5%。"), "true")
+
+    def test_marketing_source_cannot_fill_a_cover(self):
+        by = self._two("true")
+        c = src("C", ["M10"], evidence="marketing"); c["url"] = "https://c.example.com/z"
+        by["C"] = c
+        claim = {"id": "C1", "statement": "s", "covers": ["M01", "M10"], "sources": ["A", "B", "C"]}
+        r = compute_confidence(claim, by)
+        self.assertIn("partial_cover", r["reasons"])
+        self.assertNotEqual(r["status"], "accepted")
+
+    def test_number_meaning_table(self):
+        pad = " 其余正文内容用来凑够长度。" * 40
+        wrong = [("增长 + 5%", "增长 - 5%"), ("利率为5 %", "利率为5 ‰"),
+                 ("timeout .5 seconds", "timeout 5 seconds"),
+                 ("timeout 5 seconds", "timeout .5 seconds"),
+                 ("延迟 <5 秒", "延迟 >5 秒"), ("costs $5", "costs €5"),
+                 ("increase of 5", "increase of 5%"), ("costs 5", "costs $ 5 only"),
+                 ("ratio 16:9", "ratio 169"), ("温度 5 度", "温度 -5 度")]
+        for quote, body in wrong:
+            self.assertNotEqual(verify_quotes([quote], body + pad), "true", (quote, body))
+        right = [("增长 + 5%", "增长 +5%"), ("利率为5 %", "利率为 5%"),
+                 ("timeout .5 seconds", "timeout  .5 seconds"),
+                 ("延迟 <5 秒", "延迟 < 5 秒"), ("costs $5", "costs $ 5"),
+                 ("has 5 items", "it has (5 items) now"), ("version 3", "see version 3. Next"),
+                 ("version 3", "**version 3**, then"), ("5 items", "1) 5 items"),
+                 ("WCAG 2.1 AA", "meets WCAG 2.1 AA."), ("top-5 results", "top 5 results")]
+        for quote, body in right:
+            self.assertEqual(verify_quotes([quote], body), "true", (quote, body))
+
+    def test_number_meaning_table_round4(self):
+        pad = " 其余正文内容用来凑够长度。" * 40
+        wrong = [("延迟 >=5 秒", "延迟 <=5 秒"), ("利润 $5 million", "利润 -$5 million"),
+                 ("利润 -$5 million", "利润 $5 million"), ("延迟 >5 秒", "延迟 >=5 秒")]
+        for quote, body in wrong:
+            self.assertNotEqual(verify_quotes([quote], body + pad), "true", (quote, body))
+        right = [("增长5%", "增长5%。2025年持平"), ("5 items", "1. 5 items"),
+                 ("延迟 >=5 秒", "延迟 >= 5 秒"), ("利润 -$5 million", "利润 - $5 million"),
+                 ("2025年持平", "增长5%。2025年持平"), ("in 2024", "in 2024, 30 teams joined"),
+                 ("30 teams joined", "in 2024, 30 teams joined"), ("1,000 users", "over 1,000 users")]
+        for quote, body in right:
+            self.assertEqual(verify_quotes([quote], body), "true", (quote, body))
+
+    def test_fullwidth_and_ranges(self):
+        pad = " 其余正文内容用来凑够长度。" * 40
+        wrong = [("增长5%", "增长－5%"), ("5 years", "3–5 years"), ("-5 years", "3 - 5 years"),
+                 ("5 years", "3 - 5 years"), ("3 years", "3–5 years")]
+        for quote, body in wrong:
+            self.assertNotEqual(verify_quotes([quote], body + pad), "true", (quote, body))
+        right = [("增长5%", "增长5％"), ("增长-5%", "增长－5%"), ("3-5 years", "3–5 years"),
+                 ("3–5 years", "3 - 5 years"), ("２０２５年", "2025年发布")]
+        for quote, body in right:
+            self.assertEqual(verify_quotes([quote], body), "true", (quote, body))
+
+
 if __name__ == "__main__":
     unittest.main()

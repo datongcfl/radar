@@ -34,8 +34,15 @@ def compute_confidence(claim, by_id):
     best = max(levels, key=lambda x: {"none": 0, "mention": 1, "evidence": 2, "strong": 3}[x])
     base = LEVEL_BASE.get(best, 0.0)
     cap, reasons = 1.0, []
-    # Only non-rejected sources with at least evidence-level backing count toward independent corroboration.
-    corroborating = [s for s in sources if LEVELS[level_for_source(s)] >= LEVELS["evidence"]]
+    wanted = set(claim.get("covers") or [])
+    # Same bar as coverage._row(): only non-rejected, evidence-level sources whose
+    # quotes were machine-verified and which cover this claim count as independent.
+    corroborating = [s for s in sources
+                     if LEVELS[level_for_source(s)] >= LEVELS["evidence"]
+                     and valid_quotes(s.get("quotes"))
+                     and s.get("quote_verified") == "true"
+                     and s.get("quote_verified_by") == "web"
+                     and wanted & set(s.get("covers") or [])]
     hosts = _distinct_hosts(corroborating)
     if len(corroborating) < 2 or hosts < 2:
         cap = min(cap, 0.55)
@@ -52,13 +59,22 @@ def compute_confidence(claim, by_id):
                 and s.get("quote_verified_by") == "web"]
     verified_covers = set()
     for src in verified:
-        verified_covers |= set(src.get("covers") or [])
+        # Marketing/metadata-level sources cannot carry a cover on their own.
+        if LEVELS[level_for_source(src)] >= LEVELS["evidence"]:
+            verified_covers |= set(src.get("covers") or [])
     if not verified:
         cap = min(cap, 0.40)
         reasons.append("no_verified_source")
     elif not (set(claim.get("covers") or []) & verified_covers):
         cap = min(cap, 0.30)
         reasons.append("unsupported_by_verified_sources")
+    uncovered = []
+    backing = verified_covers if verified else supported
+    if wanted & backing:
+        uncovered = sorted(wanted - backing)
+        if uncovered:
+            cap = min(cap, 0.55)
+            reasons.append("partial_cover")
     if not any(valid_quotes(s.get("quotes")) for s in sources):
         cap = min(cap, 0.40)
         reasons.append("no_quote")
@@ -74,6 +90,7 @@ def compute_confidence(claim, by_id):
     return {"confidence": conf, "label": label, "status": status,
             "reasons": reasons, "source_count": len(sources),
             "verified_count": len(verified), "distinct_hosts": hosts,
+            "counted_sources": len(corroborating), "uncovered": uncovered,
             "best_level": best}
 
 
@@ -159,8 +176,10 @@ def _next_action(row):
         return "换来源或改主张"
     if "contradiction" in row["reasons"]:
         return "复核矛盾"
+    if "partial_cover" in row["reasons"]:
+        return "给 %s 补已验证来源，或缩小主张范围" % "、".join(row.get("uncovered") or [])
     if "single_source" in row["reasons"]:
-        return "找第二个独立来源"
+        return "找第二个已验证的独立来源"
     if "no_quote" in row["reasons"]:
         return "补 quote"
     if "proprietary_reference" in row["reasons"]:
