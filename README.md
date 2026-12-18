@@ -59,6 +59,7 @@ runs/weak-current-demo/
 ├── coverage.md       # 覆盖明细
 ├── gaps.md           # 无证据 + 单源待印证
 ├── report.md         # 汇总/低星发现/许可问题/来源清单
+├── audit.html        # 可审计的 HTML 报告（单文件，无外链）
 └── state.json        # run 元数据、pack/seeds 哈希
 ```
 
@@ -130,6 +131,8 @@ python3 -m radar claims --pack <pack.json> --run <run-dir> --claims <claims.json
 
 ```bash
 GITHUB_TOKEN=... python3 -m radar run ... --github --limit 3 --max-queries 3
+# 可选：GitHub 默认按 updated（不按星数）；可加 --github-sort best-match
+GITHUB_TOKEN=... python3 -m radar run ... --github --github-sort best-match
 GITEE_TOKEN=...  python3 -m radar run ... --gitee  --limit 3 --max-queries 3
 
 # 可选：forward snowballing（GitHub forks）
@@ -146,7 +149,7 @@ python3 -m radar run ... --fetch --fetch-limit 5
 python3 -m radar run ... --web --web-limit 5 --respect-robots
 ```
 
-网络选项（`--github/--gitee/--snowball/--fetch/--web`）需要本机有 `curl`；没有会直接报错，不会逐条伪装成 `web_error`。
+网络选项（`--github/--gitee/--snowball/--fetch/--web/--verify-quotes`）需要本机有 `curl`；没有会直接报错，不会逐条伪装成 `web_error`。
 
 ### X 帖子与 YouTube 视频链接
 
@@ -155,7 +158,7 @@ python3 -m radar run ... --web --web-limit 5 --respect-robots
 ```bash
 python3 -m radar draft --pack <pack.json> --url https://x.com/<作者>/status/<编号> --covers M02 --out draft.json
 python3 -m radar draft --pack <pack.json> --url "https://www.youtube.com/watch?v=<视频编号>" --covers M02 --out draft.json
-python3 -m radar run --pack <pack.json> --seeds draft.json --out runs/x --verify-quotes --require-web-verify
+python3 -m radar run --pack <pack.json> --seeds draft.json --title "<标题>" --out runs/x --verify-quotes --require-web-verify
 ```
 
 - X：只读你给的那一条帖子（`x.com` / `twitter.com` 及其移动版子域名、`fxtwitter.com` 等镜像域名的 `/<作者>/status/<编号>`，以及不带作者的 `/i/status/<编号>`、`/i/web/status/<编号>`），经公开镜像 `api.fxtwitter.com` 取正文、作者、发布时间、互动数；帖子正文按原句核验。来源标 `source_kind: x_post`。
@@ -185,6 +188,8 @@ token 只通过 `Authorization: Bearer` 发送，不拼进 URL、不写日志；
 - `none`：没有来源。
 
 单源不是不能用，是不能当“已证实”用。`gaps.md` 会单独列“单源待印证”。
+
+独立 host 不等于独立利益方：同一项目的代码仓库与官网仍可能同源，需要人工确认。
 
 ### 证据阶梯的方向
 
@@ -264,10 +269,10 @@ python3 -m radar claims \
 | v0.2 | 可迭代 | `scan --since`、来源 hash/ETag、定时触发 |
 | v0.3 | 多平台 | Gitee、网页/浏览器、docling、grant/ScanCode |
 | v0.4 | 证据层 | claim/置信度/矛盾/复核队列 |
-| v0.5 | 弱电真实来源（当前） | 13→34 条来源 + 基线；第二行业待定 |
+| v0.5 | 弱电真实来源 | 13→34 条来源 + 基线；第二行业待定 |
 | v1.0 | 稳定契约 | schema 冻结、迁移、handoff、可选 plugin/MCP |
 
-详见 [ROADMAP.md](ROADMAP.md)。不承诺日期，也不承诺“收集所有开源信息”。
+当前软件版本为 `v1.7.0`；详见 [ROADMAP.md](ROADMAP.md)。不承诺日期，也不承诺“收集所有开源信息”。
 
 ## 测试
 
@@ -275,7 +280,7 @@ python3 -m radar claims \
 python3 -m unittest discover -s tests -v
 ```
 
-77 个用例覆盖：pack/seeds 校验、Seed Lite 默认值、`--strict` 拒绝最小字段、URL 规范化、单源上限、双源 strong、mention/none、gaps、来源级变更、Gitee metadata 映射、fetch 状态、snowball fork 映射、HTML 抽取、中文 quote、404 不冒充成功、license 提示、claim 覆盖校验/双向矛盾/CSV 注入、merge 并集/ID 唯一/canonical/平台推断/许可顺序、独立 host/单源口径、坏访问、reusable、CLI 报错、残留清理、账本审计、CLI run/scan/diff。
+单测用例覆盖：pack/seeds 校验、Seed Lite 默认值、`--strict` 拒绝最小字段、URL 规范化、单源上限、双源 strong、mention/none、gaps、来源级变更、Gitee metadata 映射、fetch 状态、snowball fork 映射、HTML 抽取、中文 quote、404 不冒充成功、license 提示、claim 覆盖校验/双向矛盾/CSV 注入、merge 并集/ID 唯一/canonical/平台推断/许可顺序、独立 host/单源口径、坏访问、reusable、CLI 报错、残留清理、账本审计、CLI run/scan/diff。
 
 ## 交给其他 Agent
 
@@ -296,8 +301,8 @@ python3 -m unittest discover -s tests -v
 radar/
 ├── radar/            # CLI + 校验 + 覆盖度 + diff
 ├── packs/            # weak-current / video-kb / data-center-ops / pet-hospital
-├── seeds/            # 两个行业的种子来源
-├── tests/            # 77 个单测
+├── seeds/            # 四个行业的种子来源
+├── tests/            # 单元测试
 ├── docs/             # PACK / MVP
 ├── .dsh/skills/radar # Skill
 └── runs/             # demo 输出

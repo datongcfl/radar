@@ -46,7 +46,7 @@
     {"id": "S23", "name": "公区温控联网", "artifacts": ["温控器", "联网方案"], "keywords": ["公区温控", "温控", "空调联网", "联网温控"]}
   ],
   "source_map": {
-    "github": ["弱电 in:readme", "弱电工程 in:readme", "弱电 报价 in:readme", "智能化 工程 管理 in:readme"],
+    "github": ["弱电 管理系统 in:readme", "弱电工程 in:readme", "弱电 报价 in:readme", "智能化 工程 管理 in:readme"],
     "gitee": ["弱电 管理", "弱电 报价 清单"],
     "npm": ["requirements traceability"],
     "pypi": ["requirements management", "license expression"],

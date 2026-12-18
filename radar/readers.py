@@ -232,13 +232,6 @@ def _caption_url_error(url, video_id, track=None):
     return None
 
 
-def _caption_url_ok(url, video_id=None, track=None):
-    if video_id is None:
-        named = [v for k, v in parse_qsl(urlsplit(_text(url)).query, keep_blank_values=True) if k == "v"]
-        video_id = named[0] if named else ""
-    return _caption_url_error(url, video_id, track) is None
-
-
 def _publish_date(video_id, timeout):
     """Best effort: the watch page carries the publish date; failure is not an error."""
     page, _, err = safe_curl_fetch("https://%s/watch?v=%s" % (YT_HOST, video_id), timeout=timeout)

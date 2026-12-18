@@ -11,7 +11,7 @@
 ## 验收标准
 
 1. `validate` 对所有 pack 都通过；
-2. `run` 能生成 7 个文件；
+2. `run` 能生成 8 个文件；
 3. 每个模块/子系统都有 `none/mention/evidence/strong`；
 4. 单源模块被降级为 `evidence`，并出现在 `gaps.md` 的“单源待印证”；
 5. 两次 run 能 `diff` 出新增/移除/覆盖变化；
@@ -21,7 +21,6 @@
 ## 已知不足
 
 - seeds 是人工/agent 填的，不是自动发现；
-- seeds 仍是人工/agent 填的，不是自动发现；
 - Gitee 只做公开仓库 metadata；
 - `--web` 只做静态 HTML，不执行 JS/登录；
 - claim 由人写，置信度是规则启发式；

@@ -1,8 +1,6 @@
 """Coverage matrix: module/subsystem x sources."""
 from __future__ import annotations
 
-from urllib.parse import urlsplit
-
 from .model import LEVELS, is_caption_source, level_for_source, source_host
 
 # 存在性阶梯（existence ladder），不是质量排序：production 只证明“东西存在”，
