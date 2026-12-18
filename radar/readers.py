@@ -1,0 +1,304 @@
+"""Read X posts and YouTube captions for links the user feeds in.
+
+Only reads the given link: no search, no login, no translated captions, no
+speech-to-text. Every request goes through web.safe_curl_fetch(), so the same
+URL/DNS checks apply. When a link cannot be read the error says so; nothing is
+made up.
+
+X: the public FxEmbed mirror (api.fxtwitter.com). Endpoint shape borrowed from
+escape9th/x-post-reader (MIT).
+YouTube: the public player endpoint lists caption tracks; the track in the
+video's own language is fetched as-is.
+"""
+from __future__ import annotations
+
+import html as _html
+import json
+import re
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlsplit
+
+from .model import normalized_host
+from .web import _sentences, safe_curl_fetch
+
+X_MIRROR = "api.fxtwitter.com"
+YT_HOST = "www.youtube.com"
+# The Android app client: its caption URLs need no browser-side token.
+_YT_CLIENT_VERSION = "20.10.38"
+_YT_UA = "com.google.android.youtube/%s (Linux; U; Android 11) gzip" % _YT_CLIENT_VERSION
+
+_X_HOSTS = {"x.com", "twitter.com", "mobile.x.com", "mobile.twitter.com"}
+_YT_HOSTS = {"youtube.com", "m.youtube.com", "music.youtube.com"}
+_X_PATH = re.compile(r"^/([A-Za-z0-9_]{1,20})/status(?:es)?/(\d{5,25})(?:/|$)")
+_YT_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_CACHE = {}  # one successful read per link per process
+
+
+def x_status_ref(url):
+    """(handle, status_id) for an X/Twitter post link, else None."""
+    if normalized_host(url) not in _X_HOSTS:
+        return None
+    m = _X_PATH.match(urlsplit(str(url).strip()).path or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+def youtube_video_id(url):
+    """Video id for watch / youtu.be / shorts / live / embed links, else None."""
+    parts = urlsplit(str(url or "").strip())
+    host = normalized_host(url)
+    segs = [s for s in (parts.path or "").split("/") if s]
+    vid = None
+    if host == "youtu.be" and segs:
+        vid = segs[0]
+    elif host in _YT_HOSTS:
+        if segs[:1] == ["watch"]:
+            vid = (parse_qs(parts.query).get("v") or [""])[0]
+        elif len(segs) >= 2 and segs[0] in {"shorts", "live", "embed"}:
+            vid = segs[1]
+    return vid if vid and _YT_ID.match(vid) else None
+
+
+def link_kind(url):
+    """'x', 'youtube' or None."""
+    if x_status_ref(url):
+        return "x"
+    if youtube_video_id(url):
+        return "youtube"
+    return None
+
+
+def _iso(ts):
+    try:
+        return datetime.fromtimestamp(int(ts), tz=timezone.utc).isoformat(timespec="seconds")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _article_text(article):
+    """Long-form X Article body, when the post carries one."""
+    if not isinstance(article, dict):
+        return ""
+    blocks = (article.get("content") or {}).get("blocks") or []
+    parts = [str(article.get("title") or "")]
+    parts += [str(b.get("text") or "") for b in blocks if isinstance(b, dict)]
+    return "\n\n".join(p for p in parts if p.strip())
+
+
+def parse_x_payload(raw, status_id):
+    """Mirror JSON -> (info, error)."""
+    try:
+        data = json.loads(raw or "")
+    except ValueError:
+        return None, "X 镜像返回的不是 JSON"
+    tweet = data.get("tweet") if isinstance(data, dict) else None
+    if not isinstance(tweet, dict):
+        return None, "X 镜像没有返回帖子（%s）" % str(
+            data.get("message") if isinstance(data, dict) else "")[:80]
+    if str(tweet.get("id") or "") != str(status_id):
+        return None, "X 镜像返回的帖子编号与链接不一致"
+    body = "\n\n".join(x for x in ((tweet.get("text") or "").strip(),
+                                   _article_text(tweet.get("article"))) if x)
+    if not body:
+        return None, "帖子没有文字正文（可能只有图片或视频）"
+    author = tweet.get("author") or {}
+    handle = author.get("screen_name") or ""
+    first = body.splitlines()[0].strip()
+    return {
+        "kind": "x",
+        "title": "@%s: %s" % (handle, first[:60]),
+        "text": body,
+        "segments": [ln.strip() for ln in body.splitlines() if ln.strip()],
+        "language": tweet.get("lang") or "",
+        "marks": {
+            "source_kind": "x_post",
+            "author": ("%s (@%s)" % (author.get("name") or "", handle)).strip(),
+            "published_at": _iso(tweet.get("created_timestamp")) or tweet.get("created_at"),
+            "stats": {k: tweet.get(k) for k in
+                      ("likes", "retweets", "replies", "bookmarks", "views")},
+            "read_via": X_MIRROR,
+        },
+    }, None
+
+
+def read_x_post(url, timeout=20):
+    """Returns (info, http_status, error)."""
+    ref = x_status_ref(url)
+    if not ref:
+        return None, 0, "不是 X 帖子链接"
+    api = "https://%s/%s/status/%s" % (X_MIRROR, ref[0], ref[1])
+    raw, status, err = safe_curl_fetch(api, headers=["Accept: application/json"], timeout=timeout)
+    if err:
+        return None, status, "X 镜像（%s）没读到: %s" % (X_MIRROR, err)
+    info, perr = parse_x_payload(raw, ref[1])
+    return info, status, perr
+
+
+def parse_timedtext(xml):
+    """YouTube caption XML (srv1 <text> or srv3 <p>) -> list of caption lines."""
+    out = []
+    for m in re.finditer(r"<(p|text)\b[^>]*>(.*?)</\1>", xml or "", re.S):
+        line = _html.unescape(re.sub(r"<[^>]+>", "", m.group(2)))
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            out.append(line)
+    return out
+
+
+def pick_caption_track(tracks):
+    """The track in the video's own language. Never a translated one.
+
+    The auto-generated (asr) track is always in the spoken language, so a
+    human-made track in that same language wins; otherwise the asr track;
+    with no asr track, the first human-made track.
+    """
+    tracks = [t for t in (tracks or []) if isinstance(t, dict) and t.get("baseUrl")]
+    asr = [t for t in tracks if t.get("kind") == "asr"]
+    manual = [t for t in tracks if t.get("kind") != "asr"]
+    if asr:
+        lang = str(asr[0].get("languageCode") or "").split("-")[0]
+        same = [t for t in manual if str(t.get("languageCode") or "").split("-")[0] == lang]
+        return same[0] if same else asr[0]
+    return manual[0] if manual else None
+
+
+def _caption_url_ok(url):
+    parts = urlsplit(str(url or ""))
+    return (parts.scheme == "https" and (parts.hostname or "").lower() == YT_HOST
+            and parts.path == "/api/timedtext" and "tlang" not in parse_qs(parts.query))
+
+
+def _publish_date(video_id, timeout):
+    """Best effort: the watch page carries the publish date; failure is not an error."""
+    page, _, err = safe_curl_fetch("https://%s/watch?v=%s" % (YT_HOST, video_id), timeout=timeout)
+    if err or not page:
+        return None
+    m = (re.search(r'itemprop="datePublished"\s+content="([^"]+)"', page)
+         or re.search(r'"publishDate":"([^"]+)"', page))
+    return m.group(1) if m else None
+
+
+def read_youtube(url, timeout=20, want_date=False):
+    """Returns (info, http_status, error). Captions only; no audio transcription."""
+    vid = youtube_video_id(url)
+    if not vid:
+        return None, 0, "不是 YouTube 视频链接"
+    body = json.dumps({"context": {"client": {
+        "clientName": "ANDROID", "clientVersion": _YT_CLIENT_VERSION,
+        "androidSdkVersion": 30, "hl": "en"}}, "videoId": vid})
+    raw, status, err = safe_curl_fetch(
+        "https://%s/youtubei/v1/player?prettyPrint=false" % YT_HOST,
+        headers=["Content-Type: application/json"], timeout=timeout, ua=_YT_UA, data=body)
+    if err:
+        return None, status, "YouTube 视频信息没读到: %s" % err
+    try:
+        data = json.loads(raw or "")
+    except ValueError:
+        return None, status, "YouTube 返回的不是 JSON"
+    play = data.get("playabilityStatus") or {}
+    if play.get("status") != "OK":
+        return None, status, "YouTube 不给读这个视频: %s %s" % (
+            play.get("status") or "", str(play.get("reason") or "")[:120])
+    details = data.get("videoDetails") or {}
+    if details.get("videoId") != vid:
+        return None, status, "YouTube 返回的视频编号与链接不一致"
+    tracks = ((data.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}
+              ).get("captionTracks") or []
+    track = pick_caption_track(tracks)
+    if not track:
+        return None, status, "这个视频没有字幕（不做语音转文字）"
+    if not _caption_url_ok(track["baseUrl"]):
+        return None, status, "字幕地址不是预期的 YouTube 地址，已拒绝"
+    xml, cstatus, cerr = safe_curl_fetch(track["baseUrl"], timeout=timeout)
+    if cerr:
+        return None, cstatus, "YouTube 字幕没读到: %s" % cerr
+    segments = parse_timedtext(xml)
+    if not segments:
+        return None, cstatus, "YouTube 字幕接口返回空内容"
+    auto = track.get("kind") == "asr"
+    marks = {
+        "source_kind": "youtube_captions",
+        "caption_kind": "auto" if auto else "manual",
+        "caption_lang": track.get("languageCode") or "",
+        "channel": details.get("author") or "",
+        "views": details.get("viewCount"),
+        "read_via": YT_HOST,
+    }
+    if want_date:
+        marks["published_at"] = _publish_date(vid, timeout)
+    return {
+        "kind": "youtube",
+        "title": details.get("title") or vid,
+        "text": " ".join(segments),
+        "segments": segments,
+        "language": str(track.get("languageCode") or "").split("-")[0],
+        "marks": marks,
+    }, cstatus, None
+
+
+def read_link(url, timeout=20, want_date=False):
+    """Read an X or YouTube link once per process. Returns (info, status, error)."""
+    kind = link_kind(url)
+    if not kind:
+        return None, 0, "不是 X 或 YouTube 链接"
+    key = (kind, x_status_ref(url)[1] if kind == "x" else youtube_video_id(url))
+    hit = _CACHE.get(key)
+    if hit and not (want_date and kind == "youtube" and "published_at" not in hit["marks"]):
+        return hit, 200, None
+    if kind == "x":
+        info, status, err = read_x_post(url, timeout=timeout)
+    else:
+        info, status, err = read_youtube(url, timeout=timeout, want_date=want_date)
+    if info and not err:
+        _CACHE[key] = info
+    return info, status, err
+
+
+def link_marks(url):
+    """Type marks (source_kind, caption_kind, ...) from a read done earlier in this process."""
+    kind = link_kind(url)
+    if not kind:
+        return {}
+    key = (kind, x_status_ref(url)[1] if kind == "x" else youtube_video_id(url))
+    return dict((_CACHE.get(key) or {}).get("marks") or {})
+
+
+def link_page(info):
+    """Shape a read result like web.extract_html() output."""
+    return {"title": info.get("title") or "", "description": "", "text": info.get("text") or "",
+            "truncated": False, "no_license_scan": True, "quotes": candidate_quotes(info)}
+
+
+def candidate_quotes(info, keywords=None, max_quotes=3):
+    """Verbatim candidates: post sentences per line, or runs of caption lines.
+
+    Machine captions have no punctuation, so sentence splitting does not work
+    there; consecutive caption lines are joined into 80-180 char runs instead.
+    Runs that mention a pack keyword come first.
+    """
+    segments = info.get("segments") or []
+    if info.get("kind") == "youtube":
+        pool, cur = [], ""
+        for seg in segments:
+            nxt = (cur + " " + seg).strip()
+            if len(nxt) > 180 and cur:
+                pool.append(cur)
+                nxt = seg
+            cur = nxt
+            if len(cur) >= 80:
+                pool.append(cur)
+                cur = ""
+        if cur and not pool:
+            pool.append(cur)
+    else:
+        sents = []
+        for line in segments:
+            # A line that is only a link (plus an emoji or a bullet) is not a sentence.
+            if len(re.sub(r"https?://\S+", "", line).strip()) < 12:
+                continue
+            sents.extend(s for s in _sentences(line) if not s.endswith("…"))
+        pool = [s for s in sents if 25 <= len(s) <= 180] or [s for s in sents if len(s) >= 12]
+    kws = [str(k).lower() for k in (keywords or []) if str(k).strip()]
+    if kws:
+        pool = ([p for p in pool if any(k in p.lower() for k in kws)]
+                + [p for p in pool if not any(k in p.lower() for k in kws)])
+    return list(dict.fromkeys(pool))[:max_quotes]

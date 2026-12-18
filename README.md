@@ -148,6 +148,22 @@ python3 -m radar run ... --web --web-limit 5 --respect-robots
 
 网络选项（`--github/--gitee/--snowball/--fetch/--web`）需要本机有 `curl`；没有会直接报错，不会逐条伪装成 `web_error`。
 
+### X 帖子与 YouTube 视频链接
+
+把链接直接交给 `draft`，再用草稿跑 `--verify-quotes`，流程和普通网页一样：
+
+```bash
+python3 -m radar draft --pack <pack.json> --url https://x.com/<作者>/status/<编号> --covers M02 --out draft.json
+python3 -m radar draft --pack <pack.json> --url "https://www.youtube.com/watch?v=<视频编号>" --covers M02 --out draft.json
+python3 -m radar run --pack <pack.json> --seeds draft.json --out runs/x --verify-quotes --require-web-verify
+```
+
+- X：只读你给的那一条帖子（`x.com` / `twitter.com` 的 `/status/<编号>`），经公开镜像 `api.fxtwitter.com` 取正文、作者、发布时间、互动数；帖子正文按原句核验。来源标 `source_kind: x_post`。
+- YouTube：认 `watch`、`youtu.be`、`shorts` 链接，只拉**原语言字幕**（不拉翻译字幕）加标题、频道、发布日期。来源标 `source_kind: youtube_captions`，`caption_kind` 为 `manual`（人工字幕）或 `auto`（机器字幕）。
+- **字幕封顶**：字幕来源最高到 evidence，不能 strong；也不能充当把一格抬到 strong 的第二个独立来源；只靠字幕的 claim 置信度最高 medium。机器字幕是听写，引用前请对照视频。
+- 不搜索、不登录、不做语音转文字。镜像不通、视频没字幕、被限流（429）时如实报“没读到”，不重试、不换路子、不编造。
+- 只多连两个主机：`api.fxtwitter.com`、`www.youtube.com`，都走 `safe_curl_fetch` 的同一套校验。字幕地址是以 YouTube 安卓客户端身份向公开播放信息接口取的（客户端版本写在 `radar/readers.py`，接口变动后需要更新）。
+
 ### Gitee（可选）
 
 1. Gitee → 设置 → 私人令牌 → 新建，最小权限（只读 projects/仓库读取；不要给 admin/hook）；

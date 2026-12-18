@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from .coverage import gap_rows
-from .model import level_for_source, write_json
+from .model import level_for_source, source_label, write_json
 
 _LEVEL_LABEL = {
     "strong": "STRONG · 强证",
@@ -196,7 +196,7 @@ def render_audit_html(pack, sources, coverage, state):
                 lic_text,
                 quotes_html,
                 _esc(", ".join(s.get("covers") or []) or "-"),
-                _esc(s.get("platform") or "web"),
+                _esc(source_label(s)),
                 _esc("公开" if (s.get("access_status") or "public") == "public" else s.get("access_status")),
                 lim_html,
             )
@@ -360,7 +360,7 @@ def _source_row(s):
     elif s.get("license_status") == "needs_review":
         lic += "（需复核）"
     return "| `%s` | [%s](%s) | %s | %s | %s | %s |" % (
-        s["id"], _md(s["title"]), s["url"], s.get("platform", ""),
+        s["id"], _md(s["title"]), s["url"], source_label(s) if s.get("platform") else "",
         level_for_source(s), lic, s.get("access_status", ""),
     )
 
@@ -414,7 +414,7 @@ def render_coverage(pack, sources, coverage):
             for sid in row["sources"]:
                 s = smap[sid]
                 lines.append("| `%s` | %s | %s | %s | %s |" % (
-                    sid, s["platform"], level_for_source(s),
+                    sid, source_label(s), level_for_source(s),
                     s.get("license", ""), s.get("access_status", "")))
         lines.append("")
     lines.extend(["## 子系统", ""])

@@ -260,6 +260,32 @@ def enforce_web_verification(sources):
     return sources
 
 
+def _is_caption_host(host):
+    return (host == "youtu.be" or _is_host(host, "youtube.com")
+            or _is_host(host, "youtube-nocookie.com"))
+
+
+def is_caption_source(src):
+    """YouTube 来源读到的是字幕（机器听写或人工字幕），不是页面原文。
+
+    按 URL 判断，不靠可以被改掉的字段：字幕来源自己最高 evidence，也不能
+    充当把别的来源抬到 strong / high 的“第二个独立来源”。
+    """
+    return (src.get("source_kind") == "youtube_captions"
+            or _is_caption_host(normalized_host(src.get("url", ""))))
+
+
+def source_label(src):
+    """Platform plus the source-type mark, for reports."""
+    label = src.get("platform") or "web"
+    if is_caption_source(src):
+        kind = {"auto": "机器字幕", "manual": "人工字幕"}.get(src.get("caption_kind"), "字幕")
+        return "%s·%s" % (label, kind)
+    if src.get("source_kind") == "x_post":
+        return "%s·X帖" % label
+    return label
+
+
 def level_for_source(src):
     if src.get("status") == "rejected":
         return "none"
@@ -273,7 +299,7 @@ def level_for_source(src):
         # Strong requires machine verification, not a human declaration.
         if verified == "false":
             return "mention"
-        if verified == "true" and by == "web":
+        if verified == "true" and by == "web" and not is_caption_source(src):
             return "strong"
         return "evidence"
     if has_quote and ev in {"readme", "docs"}:

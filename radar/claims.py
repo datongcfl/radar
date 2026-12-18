@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .model import LEVELS, RadarError, level_for_source, load_json, normalized_host, valid_quotes, write_json
+from .model import (LEVELS, RadarError, is_caption_source, level_for_source, load_json,
+                    normalized_host, valid_quotes, write_json)
 
 LEVEL_BASE = {"strong": 0.80, "evidence": 0.60, "mention": 0.30, "none": 0.0}
 
@@ -37,8 +38,10 @@ def compute_confidence(claim, by_id):
     wanted = set(claim.get("covers") or [])
     # Same bar as coverage._row(): only non-rejected, evidence-level sources whose
     # quotes were machine-verified and which cover this claim count as independent.
+    # Captions (YouTube) never count as the corroborating second source.
     corroborating = [s for s in sources
                      if LEVELS[level_for_source(s)] >= LEVELS["evidence"]
+                     and not is_caption_source(s)
                      and valid_quotes(s.get("quotes"))
                      and s.get("quote_verified") == "true"
                      and s.get("quote_verified_by") == "web"

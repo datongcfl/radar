@@ -60,5 +60,6 @@ python3 -m radar claims --pack packs/weak-current/pack.json --run runs/weak-curr
 ## 边界
 
 - seeds 由人或 agent 填（可用 `radar draft` 辅助起草）；`--github` 只到 metadata；
+- `radar draft --url` 也认 X 帖子链接（`/status/<编号>`，经公开镜像读正文）和 YouTube 视频链接（只读原语言字幕）。只读给定链接，不搜索、不登录；读不到就如实报，不重试。字幕来源（`source_kind: youtube_captions`）最高 evidence、不能 strong，机器字幕引用前要对照视频；
 - 不做 Gitee forks/GitHub dependents/浏览器/UI/自动 PRD；
 - 结果用于“找缺口”，不是“证明完整”。
