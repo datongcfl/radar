@@ -14,7 +14,9 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
-UA = "radar-mvp/1.7.0"
+from . import __version__
+
+UA = "radar-mvp/%s" % __version__
 MAX_FETCH_BYTES = 5242880
 _BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".arpa", ".localdomain")
 
@@ -120,12 +122,23 @@ def validate_public_url(url):
     return err
 
 
-def _extract_location(header_text):
-    location = None
-    for line in (header_text or "").splitlines():
-        if line.lower().startswith("location:"):
-            location = line.split(":", 1)[1].strip()
-    return location
+def parse_response_headers(text):
+    """Parse the last HTTP response header block, lowercasing header names.
+
+    A proxy may write a CONNECT response before the real one, and redirects can
+    leave several blocks in one capture; a new status line resets the map so
+    stale ETag/Location/Content-Type headers from an earlier hop cannot leak.
+    """
+    headers = {}
+    for line in (text or "").splitlines():
+        if line.upper().startswith("HTTP/"):
+            headers = {}
+            continue
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        headers[key.strip().lower()] = value.strip()
+    return headers
 
 
 _BINARY_CONTENT_TYPES = frozenset({
@@ -141,11 +154,8 @@ _BINARY_CONTENT_TYPES = frozenset({
 
 def _extract_content_type(header_text):
     """Return the last Content-Type media type (lowercased, without parameters)."""
-    ct = ""
-    for line in (header_text or "").splitlines():
-        if line.lower().startswith("content-type:"):
-            ct = line.split(":", 1)[1].split(";", 1)[0].strip().lower()
-    return ct
+    ct = parse_response_headers(header_text).get("content-type", "")
+    return ct.split(";", 1)[0].strip().lower()
 
 
 def _detect_binary_response(header_text, raw_bytes):
@@ -160,13 +170,16 @@ def _detect_binary_response(header_text, raw_bytes):
     return None
 
 
-def safe_curl_fetch(url, headers=None, timeout=20, max_bytes=MAX_FETCH_BYTES, max_redirects=5, ua=UA,
-                    data=None):
-    """Fetch public http(s) text via curl without -L, disabling .curlrc (-q) and proxies (--noproxy '*'),
-    stripping sensitive headers on cross-origin redirects, and pinning approved IP per hop via --resolve.
+def safe_curl_request(url, headers=None, timeout=20, max_bytes=MAX_FETCH_BYTES, max_redirects=5,
+                      ua=UA, data=None, allow_binary=False):
+    """Core public http(s) request via curl; returns (raw_bytes, status, headers_dict, err).
 
-    data (str) turns the request into a POST with that body. A POST goes through
-    the same URL/DNS checks but never follows a redirect.
+    Uses no -L, disables .curlrc (-q) and proxies (--noproxy '*'), pins the
+    approved IP per hop via --resolve, re-validates every redirect target and
+    strips sensitive headers on cross-origin redirects. data (str) makes it a
+    POST through the same checks; POST never follows a redirect.
+    Non-2xx HTTP responses come back with their body and headers and err=None;
+    safe_curl_fetch turns them into the historical "HTTP <status>" error.
     """
     current = str(url or "").strip()
     active_headers = list(headers or [])
@@ -174,7 +187,7 @@ def safe_curl_fetch(url, headers=None, timeout=20, max_bytes=MAX_FETCH_BYTES, ma
     for _ in range(max_redirects + 1):
         norm_url, approved_ip, host, port, err = resolve_public_url(current)
         if err:
-            return None, 0, err
+            return None, 0, {}, err
         cur_origin = (urlsplit(norm_url).scheme.lower(), host, port)
         if initial_origin is None:
             initial_origin = cur_origin
@@ -219,34 +232,51 @@ def safe_curl_fetch(url, headers=None, timeout=20, max_bytes=MAX_FETCH_BYTES, ma
                     encoding="utf-8", errors="replace", timeout=timeout + 5,
                 )
             except Exception as exc:
-                return None, 0, "curl 异常: %s" % exc
+                return None, 0, {}, "curl 异常: %s" % exc
             try:
                 status = int((proc.stdout or "0").strip())
             except ValueError:
                 status = 0
+            hdr_text = hdr.read_text(encoding="utf-8", errors="replace") if hdr.exists() else ""
+            resp_headers = parse_response_headers(hdr_text)
             if proc.returncode != 0:
-                return None, status, (proc.stderr or "curl exit %s" % proc.returncode).strip()[:240]
+                return None, status, resp_headers, (
+                    proc.stderr or "curl exit %s" % proc.returncode).strip()[:240]
             if status in (301, 302, 303, 307, 308):
                 if data is not None:
-                    return None, status, "HTTP %s：POST 请求不跟随重定向" % status
-                hdr_text = hdr.read_text(encoding="utf-8", errors="replace") if hdr.exists() else ""
-                loc = _extract_location(hdr_text)
+                    return None, status, resp_headers, "HTTP %s：POST 请求不跟随重定向" % status
+                loc = resp_headers.get("location")
                 if not loc:
-                    return None, status, "HTTP %s 缺少 Location 头" % status
+                    return None, status, resp_headers, "HTTP %s 缺少 Location 头" % status
                 current = urljoin(norm_url, loc)
                 continue
-            if status != 200:
-                return None, status, "HTTP %s" % status
             if body.exists() and body.stat().st_size > max_bytes:
-                return None, status, "响应体超过上限 (%d bytes)" % max_bytes
-            hdr_text = hdr.read_text(encoding="utf-8", errors="replace") if hdr.exists() else ""
+                return None, status, resp_headers, "响应体超过上限 (%d bytes)" % max_bytes
             raw_bytes = body.read_bytes() if body.exists() else b""
-            bin_err = _detect_binary_response(hdr_text, raw_bytes)
-            if bin_err:
-                return None, status, bin_err
-            text = raw_bytes.decode("utf-8", errors="replace")
-            return text, status, None
-    return None, 0, "重定向次数超过上限 (%d)" % max_redirects
+            if status == 200 and not allow_binary:
+                bin_err = _detect_binary_response(hdr_text, raw_bytes)
+                if bin_err:
+                    return None, status, resp_headers, bin_err
+            return raw_bytes, status, resp_headers, None
+    return None, 0, {}, "重定向次数超过上限 (%d)" % max_redirects
+
+
+def safe_curl_fetch(url, headers=None, timeout=20, max_bytes=MAX_FETCH_BYTES, max_redirects=5, ua=UA,
+                    data=None):
+    """Fetch public http(s) text via curl without -L, disabling .curlrc (-q) and proxies (--noproxy '*'),
+    stripping sensitive headers on cross-origin redirects, and pinning approved IP per hop via --resolve.
+
+    data (str) turns the request into a POST with that body. A POST goes through
+    the same URL/DNS checks but never follows a redirect.
+    """
+    raw, status, _, err = safe_curl_request(
+        url, headers=headers, timeout=timeout, max_bytes=max_bytes,
+        max_redirects=max_redirects, ua=ua, data=data, allow_binary=False)
+    if err:
+        return None, status, err
+    if status != 200:
+        return None, status, "HTTP %s" % status
+    return (raw or b"").decode("utf-8", errors="replace"), status, None
 
 
 _VOID_TAGS = frozenset({
