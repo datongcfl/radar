@@ -289,6 +289,83 @@ class ReviewRound2(unittest.TestCase):
             "<html><body><form><p>%s</p><input type='search' name='q'><button>Go</button></form></body></html>"
             % self.FORM_PITCH)
 
+    def test_field_in_nested_region_is_not_hidden_by_outer_search_box(self):
+        for inner in ("<nav><input type='email' name='email'><button type='submit'>Subscribe</button></nav>",
+                      "<aside><input type='email' name='email'></aside>",
+                      "<nav><aside><div><select name='plan'><option>Pro</option></select></div></aside></nav>"):
+            for outer in ("header", "footer"):
+                with self.subTest(inner=inner, outer=outer):
+                    self._assert_no_evidence(
+                        "<html><body><form action='/subscribe'><h2>Newsletter</h2><p>%s</p>"
+                        "<%s><input type='search' name='q'>%s</%s></form></body></html>"
+                        % (self.FORM_PITCH, outer, inner, outer))
+
+    def test_unclosed_nav_in_search_header_does_not_swallow_the_form_button(self):
+        self._assert_no_evidence(
+            "<html><body><form action='/subscribe'>"
+            "<header><input type='search' name='q'><nav><a href='/'>Home</a></header>"
+            "<p>%s</p><button type='submit'>Subscribe</button></form></body></html>" % self.FORM_PITCH)
+
+    def test_stray_end_tag_in_search_header_does_not_block_the_document(self):
+        html = ("<html><body><form id='form1'><header><input type='search' name='q'></nav>"
+                "<button type='submit'>Go</button></header><div><p>%s</p></div></form></body></html>"
+                % self.DOC_SENT)
+        page = extract_html(html)
+        self.assertEqual(verify_quotes([self.DOC_SENT], page["verify_text"]), "true")
+        self.assertIn(self.DOC_SENT, page["quotes"])
+
+    def test_region_end_tag_does_not_close_a_form(self):
+        self._assert_no_evidence(
+            "<html><body><header><form action='/subscribe'><p>%s</p></header>"
+            "<input type='email' name='email'><button>Subscribe</button></form></body></html>" % self.FORM_PITCH)
+
+    def test_search_form_inside_a_region_around_it_is_still_a_real_form(self):
+        for shell in ("<main><aside>%s</aside></main>", "<article><header>%s</header></article>",
+                      "<aside>%s</aside>", "<main><aside><div>%s</div></aside></main>"):
+            with self.subTest(shell=shell):
+                form = ("<form action='/search'><p>%s</p><input type='search' name='q'></form>" % self.FORM_PITCH)
+                html = "<html><body>%s</body></html>" % (shell % form)
+                page = extract_html(html)
+                self.assertNotIn("BOQ", page["verify_text"])
+                self._assert_no_evidence(html)
+
+    def test_nested_search_region_inside_plain_region_is_still_a_search_widget(self):
+        html = ("<html><body><form id='form1'><header><a href='/'>Home</a><nav><input type='search' name='q'>"
+                "<button type='submit'>Go</button></nav></header><div><p>%s</p></div></form></body></html>"
+                % self.DOC_SENT)
+        self.assertEqual(verify_quotes([self.DOC_SENT], extract_html(html)["verify_text"]), "true")
+
+    def test_inline_callout_between_bare_text_does_not_splice_a_quote(self):
+        filler = "Each rack must have two metered power strips on separate circuits. " * 6
+        for tag in ("aside", "header"):
+            with self.subTest(tag=tag):
+                html = ("<html><body><main><p>%s</p><div>Outlet metering <%s><p>Callout note about audits.</p></%s>"
+                        " is standard across all racks in the hall.</div></main></body></html>" % (filler, tag, tag))
+                page = extract_html(html)
+                spliced = "Outlet metering is standard across all racks in the hall."
+                self.assertNotIn(spliced, page["text"])
+                self.assertNotIn(spliced, page["quote_text"])
+                self.assertEqual(verify_quotes([spliced], page["verify_text"]), "false")
+                for q in page["quotes"]:
+                    self.assertEqual(verify_quotes([q], page["verify_text"]), "true", q)
+
+    def test_skipped_block_between_bare_text_does_not_splice_verify_text(self):
+        for block in ("<nav><a href='/'>Home</a></nav>", "<form><input name='email'></form>",
+                      "<footer>Copyright</footer>"):
+            with self.subTest(block=block):
+                filler = "<p>%s</p>" % ("Each rack must have two metered power strips on separate circuits. " * 6)
+                html = ("<html><body>%s<div>Outlet metering %s is standard across all racks.</div></body></html>"
+                        % (filler, block))
+                page = extract_html(html)
+                self.assertEqual(
+                    verify_quotes(["Outlet metering is standard across all racks."], page["verify_text"]), "false")
+
+    def test_callout_only_page_gets_no_meta_description_quote(self):
+        html = ("<html><head><meta name='description' content='A long enough page description for the fallback.'>"
+                "</head><body><main><aside><p>Only a callout note lives on this page, nothing else.</p></aside>"
+                "</main></body></html>")
+        self.assertEqual(extract_html(html)["quotes"], [])
+
     def _callout_cases(self):
         short_main = "<p>客房状态分为在住、预抵、待打扫、空净和维修五种，前台每班都要核对。</p>"
         long_main = "<p>%s</p>" % BODY
