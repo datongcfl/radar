@@ -116,6 +116,11 @@ def verify_source(src, timeout=20):
             out["web_extract_status"] = "unsupported_format"
         else:
             out.pop("web_extract_status", None)
+            hint = getattr(err, "access", None)
+            if hint and link_kind(src.get("url", "")):
+                # X / YouTube link that answered but had nothing to read, or wants a login.
+                out["http_status"] = status
+                out["access_status"] = hint
         return out
     out.pop("quote_verify_error", None)
     out.pop("web_extract_status", None)

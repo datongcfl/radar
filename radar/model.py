@@ -73,13 +73,63 @@ def normalized_host(url):
 
 
 # The same X post or YouTube video can be reached through several hosts.
-_X_ALIAS_HOSTS = frozenset({
-    "x.com", "twitter.com", "mobile.x.com", "mobile.twitter.com", "m.twitter.com",
-    "fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com", "api.fxtwitter.com"})
-_YT_ALIAS_HOSTS = frozenset({
-    "youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com"})
-_X_STATUS_PATH = re.compile(r"^/(?:[A-Za-z0-9_]{1,20}|i(?:/web)?)/status(?:es)?/(\d{5,25})(?:/|$)")
+# Every subdomain of these counts (m., mobile., api., d., music., ...).
+_X_ROOT_HOSTS = ("x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com")
+_YT_ROOT_HOSTS = ("youtube.com", "youtube-nocookie.com")
+_X_STATUS_PATH = re.compile(r"^/([A-Za-z0-9_]{1,20}|i(?:/web)?)/status(?:es)?/(\d{5,25})(?:/|$)")
 _YT_VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+# 11-character path words under /embed/ and /v/ that are players, not videos.
+_YT_NOT_AN_ID = frozenset({"videoseries", "live_stream"})
+
+
+def _under(host, roots):
+    return any(host == r or host.endswith("." + r) for r in roots)
+
+
+def _is_x_host(host):
+    return _under(host, _X_ROOT_HOSTS)
+
+
+def _is_youtube_host(host):
+    return host == "youtu.be" or _under(host, _YT_ROOT_HOSTS)
+
+
+def link_ref(url):
+    """('x', post_id, handle) / ('youtube', video_id, None) for a link to one post or video.
+
+    The single place where X and YouTube links are parsed: deduplication,
+    independent-source counting and the readers all go through it, so a link
+    cannot be one thing for identity and another for reading.
+    A link that names two different videos (repeated or conflicting v=) is not
+    a link to one video and gives None.
+    """
+    parts = urlsplit(str(url or "").strip())
+    if parts.scheme.lower() not in ("http", "https"):
+        return None
+    host = normalized_host(url)
+    path = parts.path or ""
+    if _is_x_host(host):
+        mm = _X_STATUS_PATH.match(path)
+        if not mm:
+            return None
+        handle = mm.group(1)
+        return ("x", mm.group(2), "i" if handle.startswith("i/") else handle)
+    if not _is_youtube_host(host):
+        return None
+    segs = [seg for seg in path.split("/") if seg]
+    named = [v for k, v in parse_qsl(parts.query, keep_blank_values=True) if k == "v"]
+    vid = None
+    if host == "youtu.be":
+        vid = segs[0] if segs else None
+    elif segs[:1] == ["watch"]:
+        vid = named[0] if named else None
+    elif len(segs) >= 2 and segs[0] in {"shorts", "live", "embed", "v"}:
+        vid = segs[1]
+    if not vid or not _YT_VIDEO_ID.match(vid) or vid in _YT_NOT_AN_ID:
+        return None
+    if any(v != vid for v in named):
+        return None
+    return ("youtube", vid, None)
 
 
 def link_identity(url):
@@ -88,30 +138,16 @@ def link_identity(url):
     Identity is the post or video id, not the host or the handle in the path:
     x.com, twitter.com, mobile and mirror links to one post are one source.
     """
-    parts = urlsplit(str(url or "").strip())
-    host = normalized_host(url)
-    path = parts.path or ""
-    if host in _X_ALIAS_HOSTS:
-        m = _X_STATUS_PATH.match(path)
-        return ("x", m.group(1)) if m else None
-    segs = [s for s in path.split("/") if s]
-    vid = None
-    if host == "youtu.be" and segs:
-        vid = segs[0]
-    elif host in _YT_ALIAS_HOSTS:
-        if segs[:1] == ["watch"]:
-            vid = (dict(parse_qsl(parts.query)).get("v") or "")
-        elif len(segs) >= 2 and segs[0] in {"shorts", "live", "embed", "v"}:
-            vid = segs[1]
-    return ("youtube", vid) if vid and _YT_VIDEO_ID.match(vid) else None
+    ref = link_ref(url)
+    return ref[:2] if ref else None
 
 
 def source_host(url):
     """Host used to count independent sources: mirrors and alternate domains fold into one."""
     host = normalized_host(url)
-    if host in _X_ALIAS_HOSTS:
+    if _is_x_host(host):
         return "x.com"
-    if host == "youtu.be" or host in _YT_ALIAS_HOSTS:
+    if _is_youtube_host(host):
         return "youtube.com"
     return host
 
@@ -309,8 +345,7 @@ def enforce_web_verification(sources):
 
 
 def _is_caption_host(host):
-    return (host == "youtu.be" or _is_host(host, "youtube.com")
-            or _is_host(host, "youtube-nocookie.com"))
+    return _is_youtube_host(host)
 
 
 def is_caption_source(src):

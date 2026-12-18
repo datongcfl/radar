@@ -16,9 +16,9 @@ import html as _html
 import json
 import re
 from datetime import datetime, timezone
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
-from .model import normalized_host
+from .model import link_ref
 from .web import _sentences, safe_curl_fetch
 
 X_MIRROR = "api.fxtwitter.com"
@@ -27,44 +27,57 @@ YT_HOST = "www.youtube.com"
 _YT_CLIENT_VERSION = "20.10.38"
 _YT_UA = "com.google.android.youtube/%s (Linux; U; Android 11) gzip" % _YT_CLIENT_VERSION
 
-_X_HOSTS = {"x.com", "twitter.com", "mobile.x.com", "mobile.twitter.com"}
-_YT_HOSTS = {"youtube.com", "m.youtube.com", "music.youtube.com"}
-_X_PATH = re.compile(r"^/([A-Za-z0-9_]{1,20})/status(?:es)?/(\d{5,25})(?:/|$)")
-_YT_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _CACHE = {}  # one successful read per link per process
 
 
+class ReadError(str):
+    """A read failure, with what it says about the link's access status.
+
+    access: 'public' when the link itself is reachable but there is nothing to
+    read (no captions, undecidable language, no text body, a refused caption
+    address); 'login_required'; None when the HTTP status decides.
+    """
+    access = None
+
+    def __new__(cls, text, access=None):
+        self = super().__new__(cls, text)
+        self.access = access
+        return self
+
+
+def link_access_status(status, err):
+    """access_status for a link that could not be read."""
+    hint = getattr(err, "access", None)
+    if hint:
+        return hint
+    return {401: "login_required", 403: "blocked", 404: "deleted"}.get(status, "unreachable")
+
+
+def _dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _text(value):
+    return value if isinstance(value, str) else ""
+
+
+# Links are parsed in model.link_ref only, so identity and reading cannot drift apart.
 def x_status_ref(url):
-    """(handle, status_id) for an X/Twitter post link, else None."""
-    if normalized_host(url) not in _X_HOSTS:
-        return None
-    m = _X_PATH.match(urlsplit(str(url).strip()).path or "")
-    return (m.group(1), m.group(2)) if m else None
+    """(handle, status_id) for an X/Twitter post link (any alias or mirror host), else None."""
+    ref = link_ref(url)
+    return (ref[2], ref[1]) if ref and ref[0] == "x" else None
 
 
 def youtube_video_id(url):
-    """Video id for watch / youtu.be / shorts / live / embed links, else None."""
-    parts = urlsplit(str(url or "").strip())
-    host = normalized_host(url)
-    segs = [s for s in (parts.path or "").split("/") if s]
-    vid = None
-    if host == "youtu.be" and segs:
-        vid = segs[0]
-    elif host in _YT_HOSTS:
-        if segs[:1] == ["watch"]:
-            vid = (parse_qs(parts.query).get("v") or [""])[0]
-        elif len(segs) >= 2 and segs[0] in {"shorts", "live", "embed"}:
-            vid = segs[1]
-    return vid if vid and _YT_ID.match(vid) else None
+    """Video id for watch / youtu.be / shorts / live / embed / v links, else None."""
+    ref = link_ref(url)
+    return ref[1] if ref and ref[0] == "youtube" else None
 
 
 def link_kind(url):
     """'x', 'youtube' or None."""
-    if x_status_ref(url):
-        return "x"
-    if youtube_video_id(url):
-        return "youtube"
-    return None
+    ref = link_ref(url)
+    return ref[0] if ref else None
 
 
 def _iso(ts):
@@ -78,9 +91,10 @@ def _article_text(article):
     """Long-form X Article body, when the post carries one."""
     if not isinstance(article, dict):
         return ""
-    blocks = (article.get("content") or {}).get("blocks") or []
-    parts = [str(article.get("title") or "")]
-    parts += [str(b.get("text") or "") for b in blocks if isinstance(b, dict)]
+    blocks = _dict(article.get("content")).get("blocks")
+    blocks = blocks if isinstance(blocks, list) else []
+    parts = [_text(article.get("title"))]
+    parts += [_text(b.get("text")) for b in blocks if isinstance(b, dict)]
     return "\n\n".join(p for p in parts if p.strip())
 
 
@@ -96,22 +110,23 @@ def parse_x_payload(raw, status_id):
             data.get("message") if isinstance(data, dict) else "")[:80]
     if str(tweet.get("id") or "") != str(status_id):
         return None, "X 镜像返回的帖子编号与链接不一致"
-    body = "\n\n".join(x for x in ((tweet.get("text") or "").strip(),
+    body = "\n\n".join(x for x in (_text(tweet.get("text")).strip(),
                                    _article_text(tweet.get("article"))) if x)
-    if not body:
-        return None, "帖子没有文字正文（可能只有图片或视频）"
-    author = tweet.get("author") or {}
-    handle = author.get("screen_name") or ""
-    first = body.splitlines()[0].strip()
+    if not body.strip():
+        return None, ReadError("帖子没有文字正文（可能只有图片或视频）", "public")
+    author = _dict(tweet.get("author"))
+    handle = _text(author.get("screen_name")).strip()
+    name = _text(author.get("name")).strip()
+    first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
     return {
         "kind": "x",
-        "title": "@%s: %s" % (handle, first[:60]),
+        "title": ("@%s: %s" % (handle, first[:60])) if handle else first[:60],
         "text": body,
         "segments": [ln.strip() for ln in body.splitlines() if ln.strip()],
-        "language": tweet.get("lang") or "",
+        "language": _text(tweet.get("lang")),
         "marks": {
             "source_kind": "x_post",
-            "author": ("%s (@%s)" % (author.get("name") or "", handle)).strip(),
+            "author": (("%s (@%s)" % (name, handle)).strip() if handle else name),
             "published_at": _iso(tweet.get("created_timestamp")) or tweet.get("created_at"),
             "stats": {k: tweet.get(k) for k in
                       ("likes", "retweets", "replies", "bookmarks", "views")},
@@ -144,13 +159,16 @@ def parse_timedtext(xml):
     return out
 
 
+def _lang_code(track):
+    return _text(_dict(track).get("languageCode")).strip()
+
+
 def _base_lang(track):
-    return str(track.get("languageCode") or "").split("-")[0].lower()
+    return _lang_code(track).split("-")[0].lower()
 
 
 def _track_order(track):
-    return (str(track.get("languageCode") or ""), str(track.get("vssId") or ""),
-            str(track.get("baseUrl") or ""))
+    return (_lang_code(track), str(track.get("vssId") or ""), str(track.get("baseUrl") or ""))
 
 
 def choose_caption_track(tracks):
@@ -161,22 +179,27 @@ def choose_caption_track(tracks):
     (asr) track: a human-made track in that language wins, otherwise the asr
     track. Without an asr track a single human-made language is taken as is;
     several human-made languages cannot be told apart, so nothing is read.
+    A track without a language code makes the language undecidable: nothing is read.
     """
-    tracks = [t for t in (tracks or []) if isinstance(t, dict) and t.get("baseUrl")]
+    tracks = tracks if isinstance(tracks, list) else []
+    tracks = [t for t in tracks if isinstance(t, dict) and _text(t.get("baseUrl"))]
     if not tracks:
-        return None, "这个视频没有字幕（不做语音转文字）"
+        return None, ReadError("这个视频没有字幕（不做语音转文字）", "public")
+    if any(not _base_lang(t) for t in tracks):
+        return None, ReadError("有字幕没标语言，判断不了原语言，没读", "public")
     asr = sorted((t for t in tracks if t.get("kind") == "asr"), key=_track_order)
     manual = sorted((t for t in tracks if t.get("kind") != "asr"), key=_track_order)
     if asr:
         langs = sorted({_base_lang(t) for t in asr})
         if len(langs) > 1:
-            return None, "视频有多种语言的自动字幕（%s），判断不了原语言，没读" % "、".join(langs)
+            return None, ReadError(
+                "视频有多种语言的自动字幕（%s），判断不了原语言，没读" % "、".join(langs), "public")
         same = [t for t in manual if _base_lang(t) == langs[0]]
         return (same[0] if same else asr[0]), None
     langs = sorted({_base_lang(t) for t in manual})
     if len(langs) > 1:
-        return None, ("视频有多种语言的人工字幕（%s）且没有自动字幕，判断不了哪条是原语言，没读"
-                      % "、".join(langs))
+        return None, ReadError("视频有多种语言的人工字幕（%s）且没有自动字幕，判断不了哪条是原语言，没读"
+                               % "、".join(langs), "public")
     return manual[0], None
 
 
@@ -187,22 +210,32 @@ def pick_caption_track(tracks):
 
 def _caption_url_error(url, video_id, track=None):
     """Why a caption address must not be fetched, or None when it is the expected one."""
-    parts = urlsplit(str(url or ""))
-    query = parse_qs(parts.query)
-    if not (parts.scheme == "https" and (parts.hostname or "").lower() == YT_HOST
-            and parts.path == "/api/timedtext" and "tlang" not in query):
-        return "字幕地址不是预期的 YouTube 地址，已拒绝"
-    if query.get("v") != [video_id]:
-        return "字幕地址指向的视频与链接不是同一个，已停止核验"
-    want = str((track or {}).get("languageCode") or "")
-    if want and query.get("lang") != [want]:
-        return "字幕地址的语言与所选字幕不一致，已停止核验"
+    try:
+        parts = urlsplit(_text(url))
+    except ValueError:
+        return ReadError("字幕地址不是预期的 YouTube 地址，已拒绝", "public")
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    # netloc, not hostname: a port or a user@ part is not the expected address.
+    # Parameter names are matched case-insensitively so "TLANG" or "V" cannot slip by.
+    names = [k.lower() for k, _ in pairs]
+    if not (parts.scheme == "https" and parts.netloc.lower() == YT_HOST
+            and parts.path == "/api/timedtext" and "tlang" not in names):
+        return ReadError("字幕地址不是预期的 YouTube 地址，已拒绝", "public")
+    if any(k != k.lower() for k, _ in pairs if k.lower() in ("v", "lang")):
+        return ReadError("字幕地址不是预期的 YouTube 地址，已拒绝", "public")
+    if not video_id or [v for k, v in pairs if k == "v"] != [video_id]:
+        return ReadError("字幕地址指向的视频与链接不是同一个，已停止核验", "public")
+    if track is not None:
+        want = _lang_code(track)
+        if not want or [v for k, v in pairs if k == "lang"] != [want]:
+            return ReadError("字幕地址的语言与所选字幕不一致，已停止核验", "public")
     return None
 
 
 def _caption_url_ok(url, video_id=None, track=None):
     if video_id is None:
-        video_id = (parse_qs(urlsplit(str(url or "")).query).get("v") or [""])[0]
+        named = [v for k, v in parse_qsl(urlsplit(_text(url)).query, keep_blank_values=True) if k == "v"]
+        video_id = named[0] if named else ""
     return _caption_url_error(url, video_id, track) is None
 
 
@@ -233,15 +266,20 @@ def read_youtube(url, timeout=20, want_date=False):
         data = json.loads(raw or "")
     except ValueError:
         return None, status, "YouTube 返回的不是 JSON"
-    play = data.get("playabilityStatus") or {}
+    if not isinstance(data, dict):
+        return None, status, "YouTube 返回的不是预期的结构"
+    play = _dict(data.get("playabilityStatus"))
     if play.get("status") != "OK":
-        return None, status, "YouTube 不给读这个视频: %s %s" % (
-            play.get("status") or "", str(play.get("reason") or "")[:120])
-    details = data.get("videoDetails") or {}
+        state = _text(play.get("status"))
+        return None, status, ReadError(
+            "YouTube 不给读这个视频: %s %s" % (state, _text(play.get("reason"))[:120]),
+            "login_required" if state == "LOGIN_REQUIRED" else None)
+    details = _dict(data.get("videoDetails"))
     if details.get("videoId") != vid:
         return None, status, "YouTube 返回的视频编号与链接不一致"
-    tracks = ((data.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}
-              ).get("captionTracks") or []
+    tracks = _dict(_dict(data.get("captions")).get("playerCaptionsTracklistRenderer")
+                   ).get("captionTracks")
+    tracks = tracks if isinstance(tracks, list) else []
     track, terr = choose_caption_track(tracks)
     if not track:
         return None, status, terr
@@ -258,12 +296,12 @@ def read_youtube(url, timeout=20, want_date=False):
     marks = {
         "source_kind": "youtube_captions",
         "caption_kind": "auto" if auto else "manual",
-        "caption_lang": track.get("languageCode") or "",
+        "caption_lang": _lang_code(track),
         # asr_track: language confirmed by the auto-generated track; only_track: the
         # single human-made language was taken, the spoken language is not confirmed.
         "caption_lang_basis": ("asr_track" if any(
             isinstance(t, dict) and t.get("kind") == "asr" for t in tracks) else "only_track"),
-        "channel": details.get("author") or "",
+        "channel": _text(details.get("author")),
         "views": details.get("viewCount"),
         "read_via": YT_HOST,
     }
@@ -271,10 +309,10 @@ def read_youtube(url, timeout=20, want_date=False):
         marks["published_at"] = _publish_date(vid, timeout)
     return {
         "kind": "youtube",
-        "title": details.get("title") or vid,
+        "title": _text(details.get("title")) or vid,
         "text": " ".join(segments),
         "segments": segments,
-        "language": str(track.get("languageCode") or "").split("-")[0],
+        "language": _lang_code(track).split("-")[0],
         "marks": marks,
     }, cstatus, None
 

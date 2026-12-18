@@ -956,7 +956,8 @@ def enrich_web(sources, limit=5, timeout=20, respect_robots=False):
             out.append(item)
             count += 1
             continue
-        from .readers import link_kind, link_page, read_link  # lazy: readers imports this module
+        from .readers import (link_access_status, link_kind, link_page,  # lazy: readers imports this module
+                              read_link)
         url = src.get("url", "")
         page = None
         if link_kind(url):
@@ -975,6 +976,15 @@ def enrich_web(sources, limit=5, timeout=20, respect_robots=False):
             if status == 200 and is_unsupported_format_error(err):
                 item["access_status"] = "public"
                 item["web_extract_status"] = "unsupported_format"
+            elif link_kind(url):
+                # A post or video that answers but has nothing to read (no captions,
+                # no text body) is still public; only a real failure is unreachable.
+                item.pop("web_extract_status", None)
+                item["access_status"] = link_access_status(status, err)
+                # Nothing was read, so nothing was verified in this run.
+                item["quote_verified"] = "unknown"
+                item["quote_verified_by"] = None
+                item["quote_verified_this_run"] = False
             else:
                 item.pop("web_extract_status", None)
                 item["access_status"] = {401: "login_required", 403: "blocked",
