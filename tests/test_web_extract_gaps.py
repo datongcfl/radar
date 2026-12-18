@@ -6,7 +6,9 @@
    were dropped from the verification text.
 """
 import unittest
+from unittest import mock
 
+from radar import draft
 from radar.web import extract_html, verify_quotes
 
 SENT = "酒店房态管理系统需要实时显示每间客房的入住、预抵、待打扫和维修状态。"
@@ -99,6 +101,93 @@ class AsideAndHeaderInsideMain(unittest.TestCase):
                 "<p>%s</p></article></body></html>" % (HEADING, BODY))
         page = extract_html(html)
         self.assertNotIn("上一篇文章", page["verify_text"])
+
+
+def _draft(html):
+    with mock.patch("radar.draft.fetch_text", return_value=(html, 200, None)):
+        info, err = draft._fetch_web_draft("https://example.com/doc")
+    return info
+
+
+class ReviewRound2(unittest.TestCase):
+    """Counter-examples from the PR #59 review."""
+
+    FORM_PITCH = ("Subscribe to receive our BOQ templates, cable schedules and tender pricing sheets "
+                  "for low-voltage projects every single week by email. Our sales engineers "
+                  "will send you a sample BOQ with unit prices and labour rates as soon as you sign up.")
+
+    def test_signup_form_beside_short_body_gives_no_quote_or_text(self):
+        html = ("<html><body><p>Specifications.</p><form><label>%s</label>"
+                "<input name='email'></form></body></html>" % self.FORM_PITCH)
+        page = extract_html(html)
+        self.assertNotIn("BOQ", page["verify_text"])
+        self.assertNotIn("BOQ", page["text"])
+        self.assertFalse(any("BOQ" in q for q in page["quotes"]))
+        info = _draft(html)
+        self.assertNotIn("BOQ", info["text"])
+        self.assertFalse(any("BOQ" in q for q in info["quotes"]))
+        self.assertEqual(info["evidence_level"], "metadata")
+        from radar.model import load_pack
+        from pathlib import Path
+        pack = load_pack(Path(__file__).resolve().parents[1] / "packs" / "weak-current" / "pack.json")
+        with mock.patch("radar.draft.fetch_text", return_value=(html, 200, None)):
+            src, err = draft.draft_source("https://example.com/doc", pack, "SRC-900")
+        self.assertFalse(any("BOQ" in q for q in (src or {}).get("quotes", [])))
+        self.assertEqual((src or {}).get("covers", []), [])
+
+    def test_short_document_wrapped_whole_in_form_is_read(self):
+        sent = "Each rack must have two metered power strips on separate circuits."
+        html = "<html><body><form id='aspnetForm'><div><h1>Rack power</h1><p>%s</p></div></form></body></html>" % sent
+        page = extract_html(html)
+        self.assertLess(len(page["verify_text"]), 200)
+        self.assertIn(sent, page["quotes"])
+        self.assertEqual(verify_quotes([sent], page["verify_text"]), "true")
+        self.assertIn(sent, _draft(html)["quotes"])
+
+    def test_header_and_aside_cannot_be_spliced(self):
+        html = ("<html><body><article><header>Outlet metering</header><aside> is standard.</aside>"
+                "<p>%s</p></article></body></html>" % (BODY * 2))
+        page = extract_html(html)
+        self.assertEqual(verify_quotes(["Outlet metering is standard."], page["verify_text"]), "false")
+        self.assertEqual(verify_quotes(["Outlet metering"], page["verify_text"]), "true")
+        self.assertEqual(verify_quotes(["is standard."], page["verify_text"]), "true")
+
+    def test_adjacent_regions_without_body_do_not_splice_either(self):
+        html = "<html><body><main><header>Outlet metering</header><aside> is standard.</aside></main></body></html>"
+        page = extract_html(html)
+        self.assertNotEqual(verify_quotes(["Outlet metering is standard."], page["verify_text"]), "true")
+
+    def _callout_cases(self):
+        short_main = "<p>客房状态分为在住、预抵、待打扫、空净和维修五种，前台每班都要核对。</p>"
+        long_main = "<p>%s</p>" % BODY
+        aside = "<aside><p>%s</p></aside>" % CALLOUT
+        return {
+            "long main": "<html><body><main>%s%s</main></body></html>" % (long_main, aside),
+            "short main": "<html><body><main>%s%s</main></body></html>" % (short_main, aside),
+            "whole page in form": "<html><body><form id='f'><article>%s%s</article></form></body></html>" % (long_main * 2, aside),
+            "short article in form": "<html><body><form id='f'><article>%s%s</article></form></body></html>" % (short_main, aside),
+        }
+
+    def test_callout_verifies_and_is_never_auto_quoted_in_every_layout(self):
+        for name, html in self._callout_cases().items():
+            with self.subTest(layout=name):
+                page = extract_html(html)
+                self.assertEqual(verify_quotes([CALLOUT], page["verify_text"]), "true")
+                self.assertNotIn(CALLOUT, page["quotes"])
+                self.assertNotIn(CALLOUT, page["text"])
+                info = _draft(html)
+                self.assertNotIn(CALLOUT, info["quotes"])
+                self.assertTrue(info["quotes"])
+
+    def test_callout_only_page_has_no_auto_quote(self):
+        html = "<html><body><main><aside><p>%s</p></aside></main></body></html>" % CALLOUT
+        page = extract_html(html)
+        self.assertEqual(page["quotes"], [])
+        self.assertEqual(_draft(html)["quotes"], [])
+
+    def test_br_inside_one_paragraph_still_verifies(self):
+        page = extract_html(BrInsideSentence.HTML)
+        self.assertEqual(verify_quotes([BrInsideSentence.FULL], page["verify_text"]), "true")
 
 
 if __name__ == "__main__":

@@ -252,6 +252,8 @@ _BLOCK_TAGS = frozenset({
     "p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "dt", "dd", "tr",
     "blockquote", "pre", "section", "article", "main", "div", "hr",
     "figcaption", "caption",
+    "aside", "header", "footer", "nav", "form", "ul", "ol", "dl", "table",
+    "figure", "details", "summary", "address",
 })
 _CELL_TAGS = frozenset({"td", "th"})
 _COOKIE_TOKEN_RE = re.compile(
@@ -280,19 +282,17 @@ def _has_cookie_token(cls_val, id_val):
 
 
 class _Extractor(HTMLParser):
-    def __init__(self):
+    def __init__(self, form_is_boilerplate=True):
         super().__init__()
         self.title, self.desc = [], ""
         self.in_title = False
-        # (tag, hard_skip, boilerplate_skip, is_main, form_only, main_exclude)
+        self.form_is_boilerplate = form_is_boilerplate
+        # (tag, hard_skip, boilerplate_skip, is_main, callout)
         self.stack = []
         self.raw_chunks = []
-        self.body_chunks = []
-        self.main_chunks = []
-        # Same as body_chunks but a bare <form> wrapper does not hide its content.
-        # Used only when the strict body comes out near-empty (ASP.NET-style pages
-        # that wrap the whole page in one <form>).
-        self.form_tolerant_chunks = []
+        self.body_chunks = []    # everything verifiable
+        self.quote_chunks = []   # body minus in-article <aside>/<header> callouts
+        self.main_chunks = []    # quote_chunks restricted to <main>/<article>
 
     def _hard_skip(self):
         return any(item[1] for item in self.stack)
@@ -300,26 +300,22 @@ class _Extractor(HTMLParser):
     def _boilerplate_skip(self):
         return any(item[2] for item in self.stack)
 
-    def _strict_boilerplate_skip(self):
-        """Boilerplate for a reason other than being inside a plain <form>."""
-        return any(item[2] and not item[4] for item in self.stack)
-
-    def _main_excluded(self):
-        return any(item[5] for item in self.stack)
-
     def _in_main(self):
         return any(item[3] for item in self.stack)
+
+    def _in_callout(self):
+        return any(item[4] for item in self.stack)
 
     def _emit(self, piece):
         if self._hard_skip():
             return
         self.raw_chunks.append(piece)
-        if not self._strict_boilerplate_skip():
-            self.form_tolerant_chunks.append(piece)
         if not self._boilerplate_skip():
             self.body_chunks.append(piece)
-            if self._in_main() and not self._main_excluded():
-                self.main_chunks.append(piece)
+            if not self._in_callout():
+                self.quote_chunks.append(piece)
+                if self._in_main():
+                    self.main_chunks.append(piece)
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -341,17 +337,19 @@ class _Extractor(HTMLParser):
                 and _has_cookie_token(attrs.get("class"), attrs.get("id")))
         )
         # An <aside> callout or an article's own <header> inside <main>/<article>
-        # is real content: keep it verifiable, but do not auto-pick quotes from it.
-        main_exclude = (tag in ("aside", "header") and not other_boilerplate
-                        and self._in_main() and not self._boilerplate_skip())
-        boilerplate = (tag in _BOILERPLATE_TAGS and not main_exclude) or other_boilerplate
-        form_only = tag == "form" and not other_boilerplate
+        # is real content: verifiable, but never an automatic quote candidate.
+        callout = (tag in ("aside", "header") and not other_boilerplate
+                   and self._in_main() and not self._boilerplate_skip())
+        tag_boilerplate = tag in _BOILERPLATE_TAGS and not callout
+        if tag == "form" and not self.form_is_boilerplate:
+            tag_boilerplate = False
+        boilerplate = tag_boilerplate or other_boilerplate
         is_main = (tag in ("main", "article") or role == "main") and not hard and not boilerplate
         if tag == "br":
             self._emit(" ")
             return
         if tag not in _VOID_TAGS:
-            self.stack.append((tag, hard, boilerplate, is_main, form_only, main_exclude))
+            self.stack.append((tag, hard, boilerplate, is_main, callout))
         if tag in _BLOCK_TAGS:
             self._emit("\n")
         elif tag in _CELL_TAGS:
@@ -456,22 +454,32 @@ def extract_html(html, max_chars=20000):
         parser.feed(html or "")
     except Exception:
         pass
+    if not _clean_blocks(parser.body_chunks):
+        # Nothing at all outside <form>: the page is wrapped whole in one form
+        # (ASP.NET style). Re-read with <form> as a plain container; nav, footer,
+        # cookie banners and callouts inside it are still handled as usual.
+        # A page with any body text beside a form never takes this path, so a
+        # sign-up form next to a short body cannot supply quotes or coverage.
+        wrapped = _Extractor(form_is_boilerplate=False)
+        try:
+            wrapped.feed(html or "")
+        except Exception:
+            pass
+        if _clean_blocks(wrapped.body_chunks):
+            parser = wrapped
     main_text = _clean_blocks(parser.main_chunks)
     body_text = _clean_blocks(parser.body_chunks)
-    if len(body_text) < 200:
-        tolerant = _clean_blocks(parser.form_tolerant_chunks)
-        if len(tolerant) >= 200:
-            body_text = tolerant  # whole page wrapped in a <form>
+    quote_text = _clean_blocks(parser.quote_chunks)
     raw_text = _clean_blocks(parser.raw_chunks)
-    chosen = main_text if len(main_text) >= 200 else body_text
+    chosen = main_text if len(main_text) >= 200 else quote_text
     truncated = len(chosen) > max_chars
     text = chosen[:max_chars]
     verify_text = body_text[:max_chars]
     verify_truncated = len(body_text) > max_chars
     license_text = raw_text[:max_chars]
     clean_sents = [s for s in _sentences(text) if not is_boilerplate_quote(s)]
-    if not clean_sents and len(main_text) >= 200 and body_text:
-        clean_sents = [s for s in _sentences(verify_text) if not is_boilerplate_quote(s)]
+    if not clean_sents and len(main_text) >= 200 and quote_text:
+        clean_sents = [s for s in _sentences(quote_text[:max_chars]) if not is_boilerplate_quote(s)]
     preferred = [s for s in clean_sents if 20 <= len(s) <= 220 and not s.endswith("…")]
     pool = preferred or clean_sents
     quotes = list(dict.fromkeys(pool))[:3]
@@ -482,6 +490,7 @@ def extract_html(html, max_chars=20000):
     return {"title": re.sub(r"\s+", " ", " ".join(parser.title)).strip(),
             "description": desc, "text": text,
             "verify_text": verify_text,
+            "quote_text": quote_text[:max_chars],
             "verify_truncated": verify_truncated,
             "license_text": license_text,
             "truncated": truncated,
