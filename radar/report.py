@@ -25,12 +25,53 @@ def _safe_http_url(url):
     return raw if raw.lower().startswith(("http://", "https://")) else ""
 
 
+def _audit_quotes(source):
+    return [quote for quote in (source.get("quotes") or []) if isinstance(quote, str) and quote.strip()]
+
+
+def _audit_quote_label(source):
+    """Describe ledger provenance without inferring a source's result from run options."""
+    if not _audit_quotes(source):
+        return "无有效引文 · 未核验"
+    result = source.get("quote_verified")
+    method = source.get("quote_verified_by")
+    this_run = source.get("quote_verified_this_run")
+    web_error = bool(source.get("web_error"))
+    # An explicit quote check error is not a result. A stored fetch error and
+    # same-run result without separate provenance are ambiguous; show that instead.
+    verify_error = source.get("quote_verify_error") or (method == "web" and this_run is True and web_error)
+    if result not in {"true", "false"}:
+        if verify_error:
+            return "联网核验失败 · 未核验"
+        if web_error:
+            return "未核验 · 网页读取失败"
+        if method == "web" and this_run is True:
+            return "本轮联网核验未得出结论"
+        return "未核验"
+    if verify_error:
+        return "联网核验有错误 · 结果待复核"
+    if method == "human":
+        provenance = "人工核验"
+    elif method == "web":
+        if this_run is True:
+            provenance = "本轮联网核验"
+        elif this_run is False:
+            provenance = "历史联网核验"
+        else:
+            provenance = "联网核验（轮次无法确认）"
+    else:
+        provenance = "核验方式无法确认"
+    outcome = "引文匹配" if result == "true" else "引文不匹配"
+    return "%s · %s%s" % (provenance, outcome, " · 网页读取失败" if web_error else "")
+
+
 def render_audit_html(pack, sources, coverage, state):
     """Render a zero-CDN, single-file shadcn/ui-styled HTML audit report."""
     summary = coverage.get("summary", {})
     units = list(coverage.get("modules", [])) + list(coverage.get("subsystems", []))
     opts = (state or {}).get("options") or {}
-    verify_mode = "联网原文核验" if (opts.get("verify_quotes") or opts.get("web")) else "离线账本审计"
+    verify_mode = ("已启用联网步骤（各来源状态见账本）"
+                   if (opts.get("verify_quotes") or opts.get("web")) else "离线账本审计")
     created_at = str((state or {}).get("created_at") or "")[:19].replace("T", " ")
     radar_ver = (state or {}).get("radar_version") or ""
 
@@ -64,7 +105,7 @@ def render_audit_html(pack, sources, coverage, state):
         if not sids:
             src_str = "—"
         row_html = (
-            '<button type="button" class="unit-row" data-unit="%s">'
+            '<button type="button" class="unit-row" data-unit="%s" data-source-ids="%s" aria-pressed="false">'
             '<span class="dot %s" title="%s"></span>'
             '<span class="mono unit-id">%s</span>'
             '<span class="unit-name">%s</span>'
@@ -72,6 +113,7 @@ def render_audit_html(pack, sources, coverage, state):
             '<span class="unit-srcs mono">%s</span>'
             '</button>' % (
                 _esc(u.get("id")),
+                _esc(json.dumps(sids, ensure_ascii=False)),
                 dot_cls,
                 _esc(_LEVEL_LABEL[lvl]),
                 _esc(u.get("id")),
@@ -88,9 +130,13 @@ def render_audit_html(pack, sources, coverage, state):
             unit_rows_mod.append(row_html)
 
     _lic_zh = {"clear": "可复用", "proprietary": "专有不可复用", "needs_review": "待复核"}
+    _status_zh = {"selected": "已入选", "needs_review": "待复核", "rejected": "已拒绝（不计覆盖）"}
     source_cards = []
     for s in sources:
-        lvl = level_for_source(s)
+        quotes = _audit_quotes(s)
+        # Keep the card conservative on older ledgers that counted a blank quote.
+        # The official coverage rows above are not recomputed.
+        lvl = level_for_source(s if quotes or not s.get("quotes") else {**s, "quotes": []})
         safe_url = _safe_http_url(s.get("url"))
         title_text = _esc(s.get("title") or s.get("url") or s.get("id"))
         title_html = (
@@ -98,39 +144,43 @@ def render_audit_html(pack, sources, coverage, state):
             % (_esc(safe_url), title_text)
             if safe_url else '<span class="src-title">%s</span>' % title_text
         )
-        covers_attr = " ".join(_esc(c) for c in (s.get("covers") or []))
         quotes_html = "".join(
             '<blockquote class="quote">“%s”</blockquote>' % _esc(q)
-            for q in (s.get("quotes") or [])[:2] if str(q).strip()
+            for q in quotes[:2]
         )
         qv = s.get("quote_verified", "unknown")
-        qv_text = "已核验" if qv == "true" else ("引文不匹配" if qv == "false" else "待核验")
+        qv_text = _audit_quote_label(s)
+        status = s.get("status")
+        status_text = _status_zh.get(status, "状态未记录")
         lic_status = s.get("license_status") or "needs_review"
         lic_label = _lic_zh.get(lic_status, lic_status)
         lic_text = "%s（%s）" % (_esc(s.get("license") or "未知"), _esc(lic_label))
-        needs_attn = (qv != "true") or (lic_status != "clear")
+        needs_attn = (not quotes or qv != "true" or lic_status != "clear" or s.get("quote_verified_by") not in {"human", "web"}
+                      or s.get("quote_verify_error") or s.get("web_error") or status != "selected")
         dot_cls = "err" if (qv == "false" or lic_status == "proprietary") else ("warn" if needs_attn else "ok-dim")
         lim = s.get("limitations") or ""
         lim_text = "; ".join(str(x) for x in lim) if isinstance(lim, list) else str(lim)
         lim_html = '<div class="src-lim">边界：%s</div>' % _esc(lim_text) if lim_text else ""
         source_cards.append(
-            '<article class="src-item" data-covers="%s">'
+            '<article class="src-item" data-source-id="%s" data-status="%s">'
             '<div class="src-head">'
             '<div class="src-left"><span class="dot %s" title="%s"></span><span class="mono src-id">%s</span>%s</div>'
-            '<div class="src-meta">%s · %s · %s</div>'
+            '<div class="src-meta">%s · %s · %s · %s</div>'
             '</div>'
             '%s'
-            '<div class="src-foot"><span class="mono muted">覆盖 %s</span>'
+            '<div class="src-foot"><span class="mono muted">账本标注 %s</span>'
             '<span class="muted">%s · %s</span></div>'
             '%s'
             '</article>' % (
-                covers_attr,
+                _esc(json.dumps(s.get("id"), ensure_ascii=False)),
+                _esc(status),
                 dot_cls,
                 _esc(_LEVEL_LABEL[lvl]),
                 _esc(s.get("id")),
                 title_html,
                 _esc(_LEVEL_LABEL[lvl]),
-                qv_text,
+                _esc(status_text),
+                _esc(qv_text),
                 lic_text,
                 quotes_html,
                 _esc(", ".join(s.get("covers") or []) or "-"),
@@ -193,7 +243,7 @@ h2{margin:0;font-size:13px;font-weight:600;color:var(--text);letter-spacing:.01e
 .unit-srcs{font-size:11px;color:var(--dim);white-space:nowrap;}
 .src-list{display:flex;flex-direction:column;border-top:1px solid var(--border);}
 .src-item{padding:18px 4px;border-bottom:1px solid var(--border);}
-.src-item.hidden{display:none;}
+.ledger-note{color:var(--muted);}
 .src-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;}
 .src-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
 .src-id{font-size:11.5px;color:var(--dim);}
@@ -234,34 +284,41 @@ h2{margin:0;font-size:13px;font-weight:600;color:var(--text);letter-spacing:.01e
   <div class="sec-head">
     <h2 id="ledgerHeading">来源与引文账本（%d）</h2>
   </div>
+  <p class="ledger-note" id="ledgerNote" role="status" hidden></p>
   <section class="src-list" id="srcList">%s</section>
 </div>
 <script>
 const themeBtn = document.getElementById('themeBtn');
 themeBtn.onclick = () => document.documentElement.classList.toggle('light');
 const unitCards = Array.from(document.querySelectorAll('.unit-row'));
-const srcCards = Array.from(document.querySelectorAll('.src-item'));
+const srcList = document.getElementById('srcList');
+const srcCards = Array.from(srcList.querySelectorAll('.src-item'));
+const sourceById = new Map(srcCards.filter(card => card.dataset.status !== 'rejected')
+  .map(card => [JSON.parse(card.dataset.sourceId), card]));
 const resetBtn = document.getElementById('resetFilterBtn');
 const heading = document.getElementById('ledgerHeading');
-function filterByUnit(uid) {
-  let shown = 0;
-  unitCards.forEach(c => c.classList.toggle('active', !!uid && c.dataset.unit === uid));
-  srcCards.forEach(card => {
-    const covers = (card.dataset.covers || '').split(/\\s+/);
-    const hit = !uid || covers.includes(uid);
-    card.classList.toggle('hidden', !hit);
-    if (hit) shown++;
+const note = document.getElementById('ledgerNote');
+function filterByUnit(unit) {
+  unitCards.forEach(card => {
+    card.classList.toggle('active', card === unit);
+    card.setAttribute('aria-pressed', String(card === unit));
   });
-  resetBtn.style.display = uid ? 'inline-block' : 'none';
-  heading.textContent = uid
-    ? '来源与引文账本 · ' + uid + '（' + shown + '）'
+  const ids = unit ? JSON.parse(unit.dataset.sourceIds) : [];
+  const cards = unit ? ids.map(id => sourceById.get(id)).filter(Boolean) : srcCards;
+  srcList.replaceChildren(...cards);
+  resetBtn.style.display = unit ? 'inline-block' : 'none';
+  heading.textContent = unit
+    ? '来源与引文账本 · ' + unit.dataset.unit + '（' + cards.length + '）'
     : '来源与引文账本（' + srcCards.length + '）';
+  note.textContent = !unit ? ''
+    : !ids.length ? '此单元没有计入覆盖的来源。'
+    : cards.length !== ids.length ? '覆盖表中的部分来源在总账本不可用，未显示。' : '';
+  note.hidden = !note.textContent;
 }
-unitCards.forEach(c => c.addEventListener('click', () => {
-  const same = c.classList.contains('active');
-  filterByUnit(same ? '' : c.dataset.unit);
+unitCards.forEach(card => card.addEventListener('click', () => {
+  filterByUnit(card.classList.contains('active') ? null : card);
 }));
-resetBtn.addEventListener('click', () => filterByUnit(''));
+resetBtn.addEventListener('click', () => filterByUnit(null));
 </script>
 </body>
 </html>
