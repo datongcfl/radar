@@ -144,27 +144,66 @@ def parse_timedtext(xml):
     return out
 
 
-def pick_caption_track(tracks):
-    """The track in the video's own language. Never a translated one.
+def _base_lang(track):
+    return str(track.get("languageCode") or "").split("-")[0].lower()
 
-    The auto-generated (asr) track is always in the spoken language, so a
-    human-made track in that same language wins; otherwise the asr track;
-    with no asr track, the first human-made track.
+
+def _track_order(track):
+    return (str(track.get("languageCode") or ""), str(track.get("vssId") or ""),
+            str(track.get("baseUrl") or ""))
+
+
+def choose_caption_track(tracks):
+    """(track, error). The track in the video's own language, never a translated one.
+
+    The result does not depend on the order of the list. The only reliable
+    sign of the spoken language in the player response is the auto-generated
+    (asr) track: a human-made track in that language wins, otherwise the asr
+    track. Without an asr track a single human-made language is taken as is;
+    several human-made languages cannot be told apart, so nothing is read.
     """
     tracks = [t for t in (tracks or []) if isinstance(t, dict) and t.get("baseUrl")]
-    asr = [t for t in tracks if t.get("kind") == "asr"]
-    manual = [t for t in tracks if t.get("kind") != "asr"]
+    if not tracks:
+        return None, "这个视频没有字幕（不做语音转文字）"
+    asr = sorted((t for t in tracks if t.get("kind") == "asr"), key=_track_order)
+    manual = sorted((t for t in tracks if t.get("kind") != "asr"), key=_track_order)
     if asr:
-        lang = str(asr[0].get("languageCode") or "").split("-")[0]
-        same = [t for t in manual if str(t.get("languageCode") or "").split("-")[0] == lang]
-        return same[0] if same else asr[0]
-    return manual[0] if manual else None
+        langs = sorted({_base_lang(t) for t in asr})
+        if len(langs) > 1:
+            return None, "视频有多种语言的自动字幕（%s），判断不了原语言，没读" % "、".join(langs)
+        same = [t for t in manual if _base_lang(t) == langs[0]]
+        return (same[0] if same else asr[0]), None
+    langs = sorted({_base_lang(t) for t in manual})
+    if len(langs) > 1:
+        return None, ("视频有多种语言的人工字幕（%s）且没有自动字幕，判断不了哪条是原语言，没读"
+                      % "、".join(langs))
+    return manual[0], None
 
 
-def _caption_url_ok(url):
+def pick_caption_track(tracks):
+    """The chosen track, or None when there is none or the language is undecidable."""
+    return choose_caption_track(tracks)[0]
+
+
+def _caption_url_error(url, video_id, track=None):
+    """Why a caption address must not be fetched, or None when it is the expected one."""
     parts = urlsplit(str(url or ""))
-    return (parts.scheme == "https" and (parts.hostname or "").lower() == YT_HOST
-            and parts.path == "/api/timedtext" and "tlang" not in parse_qs(parts.query))
+    query = parse_qs(parts.query)
+    if not (parts.scheme == "https" and (parts.hostname or "").lower() == YT_HOST
+            and parts.path == "/api/timedtext" and "tlang" not in query):
+        return "字幕地址不是预期的 YouTube 地址，已拒绝"
+    if query.get("v") != [video_id]:
+        return "字幕地址指向的视频与链接不是同一个，已停止核验"
+    want = str((track or {}).get("languageCode") or "")
+    if want and query.get("lang") != [want]:
+        return "字幕地址的语言与所选字幕不一致，已停止核验"
+    return None
+
+
+def _caption_url_ok(url, video_id=None, track=None):
+    if video_id is None:
+        video_id = (parse_qs(urlsplit(str(url or "")).query).get("v") or [""])[0]
+    return _caption_url_error(url, video_id, track) is None
 
 
 def _publish_date(video_id, timeout):
@@ -203,11 +242,12 @@ def read_youtube(url, timeout=20, want_date=False):
         return None, status, "YouTube 返回的视频编号与链接不一致"
     tracks = ((data.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}
               ).get("captionTracks") or []
-    track = pick_caption_track(tracks)
+    track, terr = choose_caption_track(tracks)
     if not track:
-        return None, status, "这个视频没有字幕（不做语音转文字）"
-    if not _caption_url_ok(track["baseUrl"]):
-        return None, status, "字幕地址不是预期的 YouTube 地址，已拒绝"
+        return None, status, terr
+    uerr = _caption_url_error(track["baseUrl"], vid, track)
+    if uerr:
+        return None, status, uerr
     xml, cstatus, cerr = safe_curl_fetch(track["baseUrl"], timeout=timeout)
     if cerr:
         return None, cstatus, "YouTube 字幕没读到: %s" % cerr
@@ -219,6 +259,10 @@ def read_youtube(url, timeout=20, want_date=False):
         "source_kind": "youtube_captions",
         "caption_kind": "auto" if auto else "manual",
         "caption_lang": track.get("languageCode") or "",
+        # asr_track: language confirmed by the auto-generated track; only_track: the
+        # single human-made language was taken, the spoken language is not confirmed.
+        "caption_lang_basis": ("asr_track" if any(
+            isinstance(t, dict) and t.get("kind") == "asr" for t in tracks) else "only_track"),
         "channel": details.get("author") or "",
         "views": details.get("viewCount"),
         "read_via": YT_HOST,

@@ -159,7 +159,7 @@ python3 -m radar run --pack <pack.json> --seeds draft.json --out runs/x --verify
 ```
 
 - X：只读你给的那一条帖子（`x.com` / `twitter.com` 的 `/status/<编号>`），经公开镜像 `api.fxtwitter.com` 取正文、作者、发布时间、互动数；帖子正文按原句核验。来源标 `source_kind: x_post`。
-- YouTube：认 `watch`、`youtu.be`、`shorts` 链接，只拉**原语言字幕**（不拉翻译字幕）加标题、频道、发布日期。来源标 `source_kind: youtube_captions`，`caption_kind` 为 `manual`（人工字幕）或 `auto`（机器字幕）。
+- YouTube：认 `watch`、`youtu.be`、`shorts` 链接，只拉**原语言字幕**（不拉翻译字幕）加标题、频道、发布日期。原语言按自动字幕的语言认定：有同语言人工字幕用人工的，否则用自动字幕；没有自动字幕时，只有一种语言的人工字幕就读它并标 `caption_lang_basis: only_track`（原语言未确认），有多种语言的人工字幕则判断不了、不读并说明原因，结果不随字幕列表顺序变化。字幕地址里的视频编号、语言必须与链接和所选字幕一致，否则停止核验。同一条 X 帖子或同一个视频，不管用 `x.com`、`twitter.com`、移动版、镜像域名还是 `youtu.be` 提交，都按帖子/视频编号算同一个来源，只计一次独立佐证。来源标 `source_kind: youtube_captions`，`caption_kind` 为 `manual`（人工字幕）或 `auto`（机器字幕）。
 - **字幕封顶**：字幕来源最高到 evidence，不能 strong；也不能充当把一格抬到 strong 的第二个独立来源；只靠字幕的 claim 置信度最高 medium。机器字幕是听写，引用前请对照视频。
 - 不搜索、不登录、不做语音转文字。镜像不通、视频没字幕、被限流（429）时如实报“没读到”，不重试、不换路子、不编造。
 - 只多连两个主机：`api.fxtwitter.com`、`www.youtube.com`，都走 `safe_curl_fetch` 的同一套校验。字幕地址是以 YouTube 安卓客户端身份向公开播放信息接口取的（客户端版本写在 `radar/readers.py`，接口变动后需要更新）。

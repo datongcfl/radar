@@ -72,6 +72,50 @@ def normalized_host(url):
     return host
 
 
+# The same X post or YouTube video can be reached through several hosts.
+_X_ALIAS_HOSTS = frozenset({
+    "x.com", "twitter.com", "mobile.x.com", "mobile.twitter.com", "m.twitter.com",
+    "fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com", "api.fxtwitter.com"})
+_YT_ALIAS_HOSTS = frozenset({
+    "youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com"})
+_X_STATUS_PATH = re.compile(r"^/(?:[A-Za-z0-9_]{1,20}|i(?:/web)?)/status(?:es)?/(\d{5,25})(?:/|$)")
+_YT_VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def link_identity(url):
+    """('x', post_id) / ('youtube', video_id) for a link to one post or video, else None.
+
+    Identity is the post or video id, not the host or the handle in the path:
+    x.com, twitter.com, mobile and mirror links to one post are one source.
+    """
+    parts = urlsplit(str(url or "").strip())
+    host = normalized_host(url)
+    path = parts.path or ""
+    if host in _X_ALIAS_HOSTS:
+        m = _X_STATUS_PATH.match(path)
+        return ("x", m.group(1)) if m else None
+    segs = [s for s in path.split("/") if s]
+    vid = None
+    if host == "youtu.be" and segs:
+        vid = segs[0]
+    elif host in _YT_ALIAS_HOSTS:
+        if segs[:1] == ["watch"]:
+            vid = (dict(parse_qsl(parts.query)).get("v") or "")
+        elif len(segs) >= 2 and segs[0] in {"shorts", "live", "embed", "v"}:
+            vid = segs[1]
+    return ("youtube", vid) if vid and _YT_VIDEO_ID.match(vid) else None
+
+
+def source_host(url):
+    """Host used to count independent sources: mirrors and alternate domains fold into one."""
+    host = normalized_host(url)
+    if host in _X_ALIAS_HOSTS:
+        return "x.com"
+    if host == "youtu.be" or host in _YT_ALIAS_HOSTS:
+        return "youtube.com"
+    return host
+
+
 def valid_quotes(quotes):
     """Return non-empty string quotes only."""
     return [q.strip() for q in (quotes or []) if isinstance(q, str) and q.strip()]
@@ -85,6 +129,10 @@ def canonical_url(url):
     """Canonicalize for dedup: scheme, netloc (port), query order, tracking."""
     if not url:
         return ""
+    ident = link_identity(url)
+    if ident:
+        return ("https://x.com/i/status/%s" if ident[0] == "x"
+                else "https://youtube.com/watch?v=%s") % ident[1]
     parts = urlsplit(url.strip())
     host = (parts.hostname or "").lower()
     if host.startswith("www."):

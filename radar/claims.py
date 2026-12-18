@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .model import (LEVELS, RadarError, is_caption_source, level_for_source, load_json,
-                    normalized_host, valid_quotes, write_json)
+                    source_host, valid_quotes, write_json)
 
 LEVEL_BASE = {"strong": 0.80, "evidence": 0.60, "mention": 0.30, "none": 0.0}
 
@@ -19,7 +19,7 @@ def _sources_for(claim, by_id):
 def _distinct_hosts(sources):
     hosts = set()
     for src in sources:
-        hosts.add(normalized_host(src.get("url", "")))
+        hosts.add(source_host(src.get("url", "")))
     hosts.discard("")
     return len(hosts)
 
