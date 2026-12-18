@@ -212,6 +212,45 @@ class TestCLIUnified(unittest.TestCase):
             self.assertEqual(rows[0]["quote_verified_by"], "web")
             self.assertTrue(rows[0]["quote_verified_this_run"])
 
+    def test_web_and_verify_quotes_retries_truncated_unknown_at_200k(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            quote = "Exact specification sentence located after twenty thousand characters."
+            long_html = ("<html><head><title>Long Doc</title></head><body><main><p>"
+                         + ("Filler documentation text. " * 900)
+                         + "</p><p>" + quote + "</p></main></body></html>")
+            seeds = tmp / "seeds.json"
+            seeds.write_text(json.dumps({
+                "schema_version": 1, "pack": "weak-current",
+                "sources": [{
+                    "id": "L1", "platform": "web",
+                    "url": "https://example.com/longdoc",
+                    "title": "Long Doc", "artifact_type": "article",
+                    "access_status": "public", "license": "MIT",
+                    "license_status": "clear", "evidence_level": "real_artifact",
+                    "covers": ["M01"], "quotes": [quote],
+                    "status": "selected", "why_selected": "test",
+                }],
+            }, ensure_ascii=False), encoding="utf-8")
+            with mock.patch("radar.web.fetch_text", return_value=(long_html, 200, None)) as web_fetch, \
+                    mock.patch("radar.verify.fetch_text", return_value=(long_html, 200, None)) as verify_fetch, \
+                    mock.patch("radar.cli.shutil.which", return_value="curl"):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = cli.main(["run", "--pack", str(PACK), "--seeds", str(seeds),
+                                   "--title", "T", "--out", str(tmp / "run"),
+                                   "--web", "--verify-quotes"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(web_fetch.call_count, 1)
+            self.assertEqual(verify_fetch.call_count, 1)
+            rows = [json.loads(line) for line in
+                    (tmp / "run" / "sources.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["quote_verified"], "true")
+            self.assertEqual(rows[0]["quote_verified_by"], "web")
+            self.assertTrue(rows[0]["quote_verified_this_run"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -141,10 +141,6 @@ def parse_response_headers(text):
     return headers
 
 
-def _extract_location(header_text):
-    return parse_response_headers(header_text).get("location")
-
-
 _BINARY_CONTENT_TYPES = frozenset({
     "application/octet-stream",
     "application/zip",
