@@ -52,8 +52,11 @@ def _gitee_token():
 
 
 def cmd_run(args):
-    if (args.github or args.gitee or args.snowball or args.fetch or args.web) and not shutil.which("curl"):
-        raise RadarError("网络选项需要 curl；请先安装 curl，或去掉 --github/--gitee/--snowball/--fetch/--web")
+    if (args.github or args.gitee or args.snowball or args.fetch or args.web
+            or args.verify_quotes) and not shutil.which("curl"):
+        raise RadarError(
+            "网络选项需要 curl；请先安装 curl，或去掉 "
+            "--github/--gitee/--snowball/--fetch/--web/--verify-quotes")
     pack = load_pack(args.pack)
     seeds = load_seeds(args.seeds, pack, strict=args.strict)
     warnings = []
@@ -76,6 +79,7 @@ def cmd_run(args):
                                max_sources=args.snowball_max)
         sources.extend(got)
         warnings.extend(warns)
+    sources = merge_sources(sources)
     if args.fetch:
         sources, warns = fetch_sources(sources, limit=args.fetch_limit,
                                         timeout=args.fetch_timeout)
@@ -85,11 +89,27 @@ def cmd_run(args):
                                      timeout=args.web_timeout,
                                      respect_robots=args.respect_robots)
         warnings.extend(warns)
-    sources = merge_sources(sources)
     if args.verify_quotes:
-        sources, warns = verify_sources(sources, limit=args.verify_limit,
-                                        timeout=args.verify_timeout)
-        warnings.extend(warns)
+        if args.web:
+            # enrich_web already fetched and checked quotes for these sources
+            # (the same apply_web path); do not fetch the same page a second time.
+            skip = {
+                i for i, src in enumerate(sources)
+                if src.get("platform") in {"web", "docs"}
+                and src.get("web_extracted")
+                and src.get("quote_verified_this_run")
+                and not src.get("web_error")
+            }
+            pending = [src for i, src in enumerate(sources) if i not in skip]
+            verified, warns = verify_sources(pending, limit=args.verify_limit,
+                                             timeout=args.verify_timeout)
+            warnings.extend(warns)
+            it = iter(verified)
+            sources = [src if i in skip else next(it) for i, src in enumerate(sources)]
+        else:
+            sources, warns = verify_sources(sources, limit=args.verify_limit,
+                                            timeout=args.verify_timeout)
+            warnings.extend(warns)
     if args.require_web_verify:
         enforce_web_verification(sources)
     coverage = compute_coverage(pack, sources)

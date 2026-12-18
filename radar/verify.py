@@ -10,10 +10,8 @@ from urllib.parse import urlsplit
 
 from .model import canonical_url
 from .readers import link_kind, link_marks, read_link
-from .web import (MAX_FETCH_BYTES, extract_html, fetch_text,
+from .web import (MAX_FETCH_BYTES, UA, extract_html, fetch_text,
                   is_unsupported_format_error, safe_curl_fetch, verify_quotes)
-
-UA = "radar-mvp/1.1.0"
 
 
 def _now():

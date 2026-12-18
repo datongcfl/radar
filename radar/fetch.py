@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 import hashlib
-import subprocess
-import tempfile
 from datetime import datetime
-from pathlib import Path
+
+from .web import parse_response_headers, safe_curl_request
 
 
 def _now():
@@ -14,13 +13,7 @@ def _now():
 
 def parse_headers(text):
     """Parse the last header block (redirects can produce several)."""
-    headers = {}
-    for line in (text or "").splitlines():
-        if ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        headers[key.strip().lower()] = value.strip()
-    return headers
+    return parse_response_headers(text)
 
 
 def apply_fetch(source, status, headers, content_hash, error=None):
@@ -47,32 +40,13 @@ def apply_fetch(source, status, headers, content_hash, error=None):
 
 
 def fetch_one(url, timeout=20):
-    """Returns (status, headers, sha256, error). Uses curl; no Python dep."""
+    """Returns (status, headers, sha256, error) through the unified safe curl fetch."""
     if not str(url).startswith(("http://", "https://")):
         return 0, {}, None, "非 http(s) URL"
-    with tempfile.TemporaryDirectory() as tmp:
-        hdr = Path(tmp) / "headers.txt"
-        body = Path(tmp) / "body.bin"
-        cmd = ["curl", "-sS", "-L", "--max-time", str(timeout),
-               "-H", "User-Agent: radar-mvp/0.3", "--max-filesize", "8388608",
-               "-D", str(hdr), "-o", str(body), "-w", "%{http_code}", url]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout + 5)
-        except Exception as exc:
-            return 0, {}, None, "curl 异常: %s" % exc
-        status = 0
-        try:
-            status = int((proc.stdout or "0").strip())
-        except ValueError:
-            status = 0
-        headers = parse_headers(hdr.read_text(encoding="utf-8", errors="ignore")) if hdr.exists() else {}
-        digest = None
-        if body.exists():
-            digest = hashlib.sha256(body.read_bytes()).hexdigest()
-        err = None
-        if proc.returncode != 0:
-            err = (proc.stderr or "curl exit %s" % proc.returncode).strip()
-        return status, headers, digest, err
+    raw, status, headers, err = safe_curl_request(
+        url, timeout=timeout, max_bytes=8 * 1024 * 1024, allow_binary=True)
+    digest = hashlib.sha256(raw).hexdigest() if raw is not None else None
+    return status, headers or {}, digest, err
 
 
 def fetch_sources(sources, limit=0, timeout=20):

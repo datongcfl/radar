@@ -2,26 +2,24 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import subprocess
 import urllib.parse
+
+from .web import safe_curl_fetch
 
 CLEAR_LICENSES = {"MIT", "Apache-2.0", "BSD-3-Clause", "BSD-2-Clause", "0BSD",
                   "ISC", "MPL-2.0", "PostgreSQL", "Unlicense", "CC0-1.0"}
 
 
 def _curl_json(url, token=None, accept="application/json"):
-    cmd = ["curl", "-sS", "--max-time", "25", "-H", "User-Agent: radar-mvp",
-           "-H", "Accept: %s" % accept]
+    headers = ["Accept: %s" % accept]
     if token:
-        cmd += ["-H", "Authorization: Bearer %s" % token]
-    cmd.append(url)
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
-    if proc.returncode != 0:
-        return None, proc.stderr.strip()[:300]
+        headers.append("Authorization: Bearer %s" % token)
+    text, status, err = safe_curl_fetch(url, headers=headers, timeout=25)
+    if err:
+        return None, err
     try:
-        return json.loads(proc.stdout), None
+        return json.loads(text), None
     except Exception as exc:
         return None, "JSON 解析失败: %s" % exc
 
