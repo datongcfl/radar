@@ -312,13 +312,17 @@ class _FormScanner(HTMLParser):
 
     A form is a wrapper only when it owns no visible control: input (other than
     type hidden/button/reset), textarea, select, label, or button (other than
-    type=button/reset). A control placed outside the form but tied to it with a
-    form="id" attribute also counts. A control belongs to its form wherever it sits, including
-    a submit button in the form's own <footer>. The single exception is a
-    self-contained site-search widget: a search field itself never counts, and
-    the buttons/labels beside it are not counted only when every data field in
-    that nav/header/footer/aside region is a search field. One e-mail (or any
-    other business) field in the region makes all its non-search controls count.
+    type=button/reset). A control belongs to every form it sits in, wherever it
+    sits, including a submit button in the form's own <footer>; a control placed
+    outside the form but tied to it with a form="id" attribute also counts.
+
+    The single exception is a self-contained site-search widget *inside* the
+    form: a nav/header/footer/aside region whose data fields, nested regions
+    included, are all search fields. Its search box, buttons and labels are not
+    counted. One e-mail (or any other business) field anywhere in the region
+    makes every non-search control in it count. A search box that is not inside
+    such a region of the form (a region around the form does not qualify) is an
+    ordinary control of that form.
     Any real sign-up, search or contact form therefore stays boilerplate.
     Known limit: an untyped <button> (HTML default is submit) inside a document,
     e.g. a print button, makes the form count as real and the page is not read.
@@ -326,29 +330,45 @@ class _FormScanner(HTMLParser):
 
     def __init__(self):
         super().__init__()
-        # entries: ["form", index] | ["region", {"control", "search", "field"}] | [tag, None]
+        # entries: [tag, data]; data is the form index for "form", a stats dict
+        # {"control", "search", "field"} for a region tag, None otherwise.
         self.stack = []
         self.count = 0
         self.has_control = set()
         self.form_ids = {}        # id -> form index
         self.remote_controls = set()  # form="id" targets
 
-    def _attribute(self, upto):
-        """Charge a control to enclosing forms, stopping at the nearest region."""
+    def _charge_forms(self, upto):
+        """Charge the forms above stack[upto], up to the next enclosing region."""
         for k in range(upto - 1, -1, -1):
-            kind, data = self.stack[k]
-            if kind == "region":
-                data["control"] = True
-                return
-            if kind == "form":
+            tag, data = self.stack[k]
+            if tag == "form":
+                self.has_control.add(data)
+            elif tag in _FORM_REGION_TAGS:
+                return  # that region decides for the forms above it
+
+    def _note_control(self, is_search, is_field):
+        """Record one control on every enclosing region; charge forms not shielded by one."""
+        shielded = False
+        for k in range(len(self.stack) - 1, -1, -1):
+            tag, data = self.stack[k]
+            if tag in _FORM_REGION_TAGS:
+                shielded = True
+                if is_search:
+                    data["search"] = True
+                else:
+                    data["control"] = True
+                    if is_field:
+                        data["field"] = True
+            elif tag == "form" and not shielded:
                 self.has_control.add(data)
 
     def _close(self, k):
-        """Pop entries k.. ; a region without a search field passes its controls up."""
+        """Pop entries k.. ; a region that is not a pure search widget charges its forms."""
         for m in range(len(self.stack) - 1, k - 1, -1):
-            kind, data = self.stack[m]
-            if kind == "region" and data["control"] and (data["field"] or not data["search"]):
-                self._attribute(m)
+            tag, data = self.stack[m]
+            if tag in _FORM_REGION_TAGS and data["control"] and (data["field"] or not data["search"]):
+                self._charge_forms(m)
         del self.stack[k:]
 
     def handle_starttag(self, tag, attrs):
@@ -360,20 +380,9 @@ class _FormScanner(HTMLParser):
             if counts and target:
                 self.remote_controls.add(target)
             elif counts:
-                region = next((e[1] for e in reversed(self.stack) if e[0] == "region"), None)
-                if _is_search_field(tag, attrs):
-                    # The search box itself is never charged to a form. Outside any
-                    # region it is still a control of the form it sits in.
-                    if region is not None:
-                        region["search"] = True
-                    else:
-                        self._attribute(len(self.stack))
-                else:
-                    if region is not None and tag in ("input", "textarea", "select"):
-                        is_submit = tag == "input" and kind in ("submit", "image")
-                        if not is_submit:
-                            region["field"] = True
-                    self._attribute(len(self.stack))
+                is_field = (tag in ("textarea", "select")
+                            or (tag == "input" and kind not in ("submit", "image")))
+                self._note_control(_is_search_field(tag, attrs), is_field)
         if tag in _VOID_TAGS:
             return
         if tag == "form":
@@ -382,15 +391,18 @@ class _FormScanner(HTMLParser):
                 self.form_ids.setdefault(attrs["id"].strip(), self.count)
             self.count += 1
         elif tag in _FORM_REGION_TAGS:
-            self.stack.append(["region", {"control": False, "search": False, "field": False}])
+            self.stack.append([tag, {"control": False, "search": False, "field": False}])
         else:
             self.stack.append([tag, None])
 
     def handle_endtag(self, tag):
-        want = "form" if tag == "form" else ("region" if tag in _FORM_REGION_TAGS else tag)
+        # Match the real tag name: </header> closes the header and an unclosed
+        # <nav> inside it; a stray </nav> closes nothing. Only </form> ends a form.
         for k in range(len(self.stack) - 1, -1, -1):
-            if self.stack[k][0] == want:
+            if self.stack[k][0] == tag:
                 self._close(k)
+                break
+            if self.stack[k][0] == "form":
                 break
 
     def wrapper_forms(self):
@@ -471,6 +483,10 @@ class _Extractor(HTMLParser):
         if tag == "br":
             self._emit(" ")
             return
+        if tag in _BLOCK_TAGS:
+            # Before the push: a skipped or callout block still splits the text
+            # around it, in the streams it is kept out of as well.
+            self._emit("\n")
         if tag not in _VOID_TAGS:
             self.stack.append((tag, hard, boilerplate, is_main, callout))
         if tag in _BLOCK_TAGS:
@@ -488,6 +504,8 @@ class _Extractor(HTMLParser):
             if self.stack[i][0] == tag:
                 del self.stack[i:]
                 break
+        if tag in _BLOCK_TAGS:
+            self._emit("\n")  # after the pop, for the streams the block was kept out of
 
     def handle_data(self, data):
         if self.in_title:
@@ -615,7 +633,7 @@ def extract_html(html, max_chars=20000):
     pool = preferred or clean_sents
     quotes = list(dict.fromkeys(pool))[:3]
     desc = parser.desc.strip()
-    if (not quotes and non_boilerplate_text(body_text)
+    if (not quotes and non_boilerplate_text(quote_text)
             and len(desc) >= 20 and not is_boilerplate_quote(desc)):
         quotes.append(desc[:240])
     return {"title": re.sub(r"\s+", " ", " ".join(parser.title)).strip(),
