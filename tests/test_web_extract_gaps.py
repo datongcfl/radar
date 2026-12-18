@@ -157,6 +157,59 @@ class ReviewRound2(unittest.TestCase):
         page = extract_html(html)
         self.assertNotEqual(verify_quotes(["Outlet metering is standard."], page["verify_text"]), "true")
 
+    def _draft_source(self, html):
+        from pathlib import Path
+        from radar.model import load_pack
+        pack = load_pack(Path(__file__).resolve().parents[1] / "packs" / "weak-current" / "pack.json")
+        with mock.patch("radar.draft.fetch_text", return_value=(html, 200, None)):
+            src, err = draft.draft_source("https://example.com/doc", pack, "SRC-900")
+        return src or {}
+
+    SUBSCRIBE = "<form action='/subscribe'><h2>Newsletter</h2><p>%s</p><input type='email' name='e'><button>Subscribe</button></form>"
+    SEARCH = "<form action='/search'><label>Search the site</label><input type='search' name='q'><button>Go</button></form>"
+
+    def _assert_no_evidence(self, html):
+        page = extract_html(html)
+        self.assertEqual(page["quotes"], [])
+        self.assertNotIn("BOQ", page["verify_text"])
+        src = self._draft_source(html)
+        self.assertEqual(src.get("quotes", []), [])
+        self.assertEqual(src.get("covers", []), [])
+        self.assertEqual(src.get("evidence_level"), "metadata")
+
+    def test_subscribe_only_page_yields_no_evidence(self):
+        self._assert_no_evidence("<html><body>%s</body></html>" % (self.SUBSCRIBE % self.FORM_PITCH))
+
+    def test_search_plus_subscribe_page_yields_no_evidence(self):
+        self._assert_no_evidence("<html><body>%s%s</body></html>" % (self.SEARCH, self.SUBSCRIBE % self.FORM_PITCH))
+
+    def test_subscribe_form_with_only_a_label_and_input_yields_no_evidence(self):
+        self._assert_no_evidence("<html><body><form><label>%s</label><input name='email'></form></body></html>" % self.FORM_PITCH)
+
+    def test_wrapper_form_with_short_document_drafts_and_verifies(self):
+        sent = "Each rack must have two metered power strips on separate circuits."
+        html = ("<html><body><form id='aspnetForm'><input type='hidden' name='__VIEWSTATE' value='x'>"
+                "<div><h1>Rack power</h1><p>%s</p></div></form></body></html>" % sent)
+        page = extract_html(html)
+        self.assertIn(sent, page["quotes"])
+        self.assertEqual(verify_quotes([sent], page["verify_text"]), "true")
+        self.assertIn(sent, self._draft_source(html).get("quotes", []))
+
+    def test_wrapper_form_with_site_search_in_header_is_still_read(self):
+        sent = "Each rack must have two metered power strips on separate circuits."
+        html = ("<html><body><form id='form1'><header><input type='text' name='q'><button>Search</button></header>"
+                "<div><p>%s</p></div></form></body></html>" % sent)
+        page = extract_html(html)
+        self.assertEqual(verify_quotes([sent], page["verify_text"]), "true")
+
+    def test_wrapper_does_not_open_a_nested_or_sibling_real_form(self):
+        sent = "Each rack must have two metered power strips on separate circuits."
+        html = ("<html><body><form id='form1'><div><p>%s</p></div></form>%s</body></html>"
+                % (sent, self.SUBSCRIBE % self.FORM_PITCH))
+        page = extract_html(html)
+        self.assertEqual(verify_quotes([sent], page["verify_text"]), "true")
+        self.assertNotIn("BOQ", page["verify_text"])
+
     def _callout_cases(self):
         short_main = "<p>客房状态分为在住、预抵、待打扫、空净和维修五种，前台每班都要核对。</p>"
         long_main = "<p>%s</p>" % BODY

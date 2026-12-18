@@ -281,12 +281,66 @@ def _has_cookie_token(cls_val, id_val):
     return False
 
 
+_FORM_CONTROL_TAGS = frozenset({"input", "textarea", "select", "button"})
+_FORM_REGION_TAGS = frozenset({"nav", "header", "footer", "aside"})
+
+
+class _FormScanner(HTMLParser):
+    """Find <form> elements that only wrap content (ASP.NET-style page wrapper).
+
+    A form counts as a wrapper only when it holds no visible control of its own
+    (input other than type=hidden, textarea, select, button). Controls inside a
+    nav/header/footer/aside region of the form (a site search box) do not count.
+    Any real sign-up, search or contact form has a visible control, so it is
+    never a wrapper, however much text it carries.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.stack = []      # ("form", index) | ("region", None) | ("other", None)
+        self.count = 0
+        self.has_control = set()
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag in _FORM_CONTROL_TAGS:
+            if tag == "input" and (attrs.get("type") or "").strip().lower() == "hidden":
+                return
+            for kind, idx in reversed(self.stack):
+                if kind == "region":
+                    break
+                if kind == "form":
+                    self.has_control.add(idx)
+            if tag in ("input",):
+                return
+        if tag in _VOID_TAGS:
+            return
+        if tag == "form":
+            self.stack.append(("form", self.count))
+            self.count += 1
+        elif tag in _FORM_REGION_TAGS:
+            self.stack.append(("region", None))
+        else:
+            self.stack.append((tag, None))
+
+    def handle_endtag(self, tag):
+        want = "form" if tag == "form" else ("region" if tag in _FORM_REGION_TAGS else tag)
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == want:
+                del self.stack[i:]
+                break
+
+    def wrapper_forms(self):
+        return frozenset(i for i in range(self.count) if i not in self.has_control)
+
+
 class _Extractor(HTMLParser):
-    def __init__(self, form_is_boilerplate=True):
+    def __init__(self, wrapper_forms=frozenset()):
         super().__init__()
         self.title, self.desc = [], ""
         self.in_title = False
-        self.form_is_boilerplate = form_is_boilerplate
+        self.wrapper_forms = wrapper_forms
+        self.form_index = 0
         # (tag, hard_skip, boilerplate_skip, is_main, callout)
         self.stack = []
         self.raw_chunks = []
@@ -341,8 +395,10 @@ class _Extractor(HTMLParser):
         callout = (tag in ("aside", "header") and not other_boilerplate
                    and self._in_main() and not self._boilerplate_skip())
         tag_boilerplate = tag in _BOILERPLATE_TAGS and not callout
-        if tag == "form" and not self.form_is_boilerplate:
-            tag_boilerplate = False
+        if tag == "form":
+            if self.form_index in self.wrapper_forms:
+                tag_boilerplate = False
+            self.form_index += 1
         boilerplate = tag_boilerplate or other_boilerplate
         is_main = (tag in ("main", "article") or role == "main") and not hard and not boilerplate
         if tag == "br":
@@ -455,18 +511,26 @@ def extract_html(html, max_chars=20000):
     except Exception:
         pass
     if not _clean_blocks(parser.body_chunks):
-        # Nothing at all outside <form>: the page is wrapped whole in one form
-        # (ASP.NET style). Re-read with <form> as a plain container; nav, footer,
-        # cookie banners and callouts inside it are still handled as usual.
-        # A page with any body text beside a form never takes this path, so a
-        # sign-up form next to a short body cannot supply quotes or coverage.
-        wrapped = _Extractor(form_is_boilerplate=False)
+        # Nothing at all outside <form>: the page may be wrapped whole in one
+        # form (ASP.NET style). Re-read it, opening only forms that hold no
+        # visible control of their own; nav, footer, cookie banners and callouts
+        # inside are still handled as usual. Sign-up, search and contact forms
+        # all have a control, so they stay boilerplate and a form-only page
+        # yields no quotes and no coverage.
+        scanner = _FormScanner()
         try:
-            wrapped.feed(html or "")
+            scanner.feed(html or "")
         except Exception:
             pass
-        if _clean_blocks(wrapped.body_chunks):
-            parser = wrapped
+        wrappers = scanner.wrapper_forms()
+        if wrappers:
+            wrapped = _Extractor(wrapper_forms=wrappers)
+            try:
+                wrapped.feed(html or "")
+            except Exception:
+                pass
+            if _clean_blocks(wrapped.body_chunks):
+                parser = wrapped
     main_text = _clean_blocks(parser.main_chunks)
     body_text = _clean_blocks(parser.body_chunks)
     quote_text = _clean_blocks(parser.quote_chunks)
