@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT))
 
 from radar import readers
 from radar.draft import draft_seeds_from_urls
-from radar.model import load_pack
+from radar.model import level_for_source, load_pack
 from radar.readers import (candidate_quotes, link_kind, parse_timedtext, parse_x_payload,
                            pick_caption_track, read_link, read_x_post, read_youtube,
                            x_status_ref, youtube_video_id)
@@ -307,7 +307,8 @@ class TestDraftAndVerify(ReaderCase):
             out_bad = verify_source(bad)
         self.assertEqual(out_good["quote_verified"], "true")
         self.assertEqual(out_good["source_kind"], "x_post")
-        self.assertNotEqual(out_bad["quote_verified"], "true")
+        self.assertEqual(out_bad["quote_verified"], "false")
+        self.assertEqual(level_for_source(out_bad), "mention")
 
     def test_verify_failure_stays_unknown(self):
         s = ledger_src("S1", YT_URL, ["M02"])

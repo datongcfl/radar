@@ -765,8 +765,10 @@ def detect_license(text, url=""):
 
 
 def _strip_markdown(text):
-    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text or "")
-    return re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"<!--.*?-->", "", text or "", flags=re.S)
+    text = re.sub(r"<[A-Za-z/!?][^<>]*>", "", text)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+    return re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
 
 
 # Symbols that change what a number means. Everything else is layout.
@@ -873,17 +875,39 @@ def _split_verify_blocks(text):
     return blocks
 
 
-def verify_quotes(quotes, text, truncated=False):
-    """Return true/false/unknown by normalized block-scoped substring match."""
+# Baseline numeric quotes such as "增长5%" have 3 effective chars; one/two-char
+# fragments ("a", "的") stay unverifiable.
+MIN_QUOTE_CHARS = 3
+
+
+def _effective_chars(normalized):
+    return sum(1 for ch in normalized if ch.isalnum())
+
+
+def verify_quotes(quotes, text, truncated=False, min_chars_for_false=300):
+    """Return true/false/unknown by normalized block-scoped substring match.
+
+    A quote needs at least MIN_QUOTE_CHARS effective letters/digits/CJK after
+    normalization (and stripping HTML/markdown) to count as verified. A short
+    complete document (e.g. a post or caption track) is still enough to judge a
+    missing quote false via min_chars_for_false.
+    """
     quotes = [q for q in (quotes or []) if q and q.strip()]
     if not quotes:
         return "unknown"
     blocks = _split_verify_blocks(text)
-    if all(any(_contains(block, _norm(q)) for block in blocks) for q in quotes):
+    matched = True
+    for q in quotes:
+        norm_q = _norm(q)
+        if (_effective_chars(norm_q) < MIN_QUOTE_CHARS
+                or not any(_contains(block, norm_q) for block in blocks)):
+            matched = False
+            break
+    if matched:
         return "true"
     if truncated:
         return "unknown"
-    if sum(len(b) for b in blocks) >= 300:
+    if sum(len(b) for b in blocks) >= min_chars_for_false:
         return "false"
     return "unknown"
 

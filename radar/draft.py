@@ -1,12 +1,11 @@
 """Draft candidate seeds from URLs to reduce manual entry cost (Issue #2)."""
 from __future__ import annotations
 
-import os
 import re
 from datetime import datetime
 
 from .adapters import CLEAR_LICENSES, _curl_json, infer_covers
-from .model import (RadarError, _default_artifact, _default_title, _infer_platform,
+from .model import (_default_artifact, _default_title, _infer_platform,
                     canonical_url, load_json)
 from .readers import candidate_quotes, link_kind, read_link
 from .verify import _curl_text, _repo
@@ -18,9 +17,43 @@ def _today():
     return datetime.now().astimezone().strftime("%Y-%m-%d")
 
 
+_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}(?:\s|$)")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
+_HTML_TAG_RE = re.compile(r"<!--.*?-->|<[A-Za-z/!?][^<>]*>")
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_MD_LINK_RE = re.compile(r"\[[^\]]*\]\([^)]*\)")
+
+
+def _is_noise_line(line):
+    """True for headings, table separators, pure HTML tags and image/badge-only lines."""
+    s = (line or "").strip()
+    if not s:
+        return True
+    if _HEADING_RE.match(s):
+        return True
+    if "|" in s and "-" in s and _TABLE_SEP_RE.match(s):
+        return True
+    if all(ch in "#*_=-~ \t|:" for ch in s):
+        return True
+    plain = _HTML_TAG_RE.sub("", s)
+    plain = _MD_IMAGE_RE.sub("", plain)
+    plain = _MD_LINK_RE.sub("", plain)
+    return not any(ch.isalnum() for ch in plain)
+
+
+def _detect_language(text):
+    """zh only when the first 1000 chars have >=10 CJK characters or >=10% CJK."""
+    sample = (text or "")[:1000]
+    if not sample:
+        return "en"
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", sample))
+    return "zh" if cjk >= 10 or (cjk / len(sample) >= 0.10) else "en"
+
+
 def _candidate_quotes(text, max_quotes=3):
     """Pick clean verbatim body sentences (40-180 chars preferred)."""
-    sents = [s for s in _sentences(text) if not is_boilerplate_quote(s)]
+    lines = [line for line in (text or "").splitlines() if not _is_noise_line(line)]
+    sents = [s for s in _sentences("\n".join(lines)) if not is_boilerplate_quote(s)]
     preferred = [s for s in sents if 40 <= len(s) <= 180 and not s.endswith("…")]
     pool = preferred or [s for s in sents if len(s) >= 20 and not s.endswith("…")]
     return list(dict.fromkeys(pool))[:max_quotes]
@@ -52,7 +85,7 @@ def _fetch_github_draft(url, token=None, timeout=20):
     if lic == "NOASSERTION":
         lic = "unknown"
     desc = meta.get("description") or ""
-    body_text = "\n".join(x for x in (readme or "", desc) if x)
+    body_text = "\n\n".join(x for x in (readme or "", desc) if x)
     return {
         "title": meta.get("full_name") or _default_title(url),
         "stars": meta.get("stargazers_count"),
@@ -82,7 +115,7 @@ def _fetch_gitee_draft(url, gitee_token=None, timeout=20):
     meta = meta if isinstance(meta, dict) else {}
     lic = meta.get("license") if isinstance(meta.get("license"), str) and meta.get("license") else "unknown"
     desc = meta.get("description") or ""
-    body_text = "\n".join(x for x in (readme or "", desc) if x)
+    body_text = "\n\n".join(x for x in (readme or "", desc) if x)
     return {
         "title": meta.get("full_name") or _default_title(url),
         "stars": meta.get("stargazers_count"),
@@ -189,7 +222,7 @@ def draft_source(url, pack, source_id, covers=None, token=None, gitee_token=None
         "url": url,
         "title": info["title"],
         "artifact_type": _default_artifact(platform),
-        "language": "zh" if re.search(r"[\u4e00-\u9fff]", info.get("text", "")[:1000]) else "en",
+        "language": _detect_language(info.get("text", "")),
         "retrieved_at": _today(),
         "http_status": info.get("http_status", 200),
         "access_status": "public",

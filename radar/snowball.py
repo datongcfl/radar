@@ -5,20 +5,15 @@ Dependents / citation graphs can be added later without changing the record mode
 """
 from __future__ import annotations
 
-import urllib.parse
-from urllib.parse import urlsplit
-
 from .adapters import CLEAR_LICENSES, _curl_json
+from .model import parse_repo_ref
 
 
 def parse_github_repo(url):
-    parts = urlsplit(url)
-    if not (parts.hostname or "").endswith("github.com"):
+    ref = parse_repo_ref(url)
+    if not ref or ref.platform != "github" or ref.subkind == "other":
         return None
-    path = [p for p in parts.path.split("/") if p]
-    if len(path) < 2:
-        return None
-    return "%s/%s" % (path[0], path[1].replace(".git", ""))
+    return "%s/%s" % (ref.owner, ref.repo)
 
 
 def github_forks(repo, token=None, limit=3):
