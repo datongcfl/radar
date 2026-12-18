@@ -1432,5 +1432,117 @@ class TestFakeIpOptIn(unittest.TestCase):
         self.assertIn("--resolve", cmd)
 
 
+class TestWebCleanExtraction(unittest.TestCase):
+    def test_strips_nav_header_footer_cookie_and_prefers_main(self):
+        html = (
+            "<html><head><title>PX4 Tech Specs</title></head><body>"
+            "<header><nav><a href='/'>Products</a> <a href='/sales'>Contact Sales</a></nav></header>"
+            "<div class='cookie-banner'>Accept all cookies and privacy policy.</div>"
+            "<aside>Related Links and Sidebar Menu</aside>"
+            "<main><article>"
+            "<h1>PX4 Intelligent Rack PDU</h1>"
+            "<p>The PX4 series supports billing grade metering at the inlet and outlet level.</p>"
+            "<p>Each outlet provides real-time current, voltage, and active power telemetry.</p>"
+            "</article></main>"
+            "<footer>Copyright 2026 Example Corp. All rights reserved.</footer>"
+            "</body></html>"
+        )
+        page = extract_html(html)
+        self.assertNotIn("Contact Sales", page["text"])
+        self.assertNotIn("Accept all cookies", page["text"])
+        self.assertNotIn("Sidebar Menu", page["text"])
+        self.assertIn("PX4 Intelligent Rack PDU", page["text"])
+        self.assertIn("All rights reserved", page["license_text"])
+        self.assertTrue(page["quotes"])
+        self.assertFalse(any("Accept all cookies" in q or "Contact Sales" in q for q in page["quotes"]))
+
+    def test_block_and_table_boundaries_preserved_and_verified(self):
+        html = (
+            "<html><body><main>"
+            "<h2>Metering Matrix</h2>"
+            "<p>Inlet metering is standard across all units.</p>"
+            "<table><tr><th>Model</th><th>Metering</th></tr>"
+            "<tr><td>PX 4000</td><td>Outlet Metered</td></tr>"
+            "<tr><td>PX 1000</td><td>Input Metered</td></tr></table>"
+            "</main></body></html>"
+        )
+        page = extract_html(html)
+        self.assertIn("Metering Matrix\nInlet metering is standard across all units.", page["text"])
+        self.assertIn("PX 4000 | Outlet Metered", page["text"])
+        self.assertIn("PX 1000 | Input Metered", page["text"])
+        self.assertEqual(verify_quotes(["PX 4000 Outlet Metered"], page["text"]), "true")
+
+    def test_void_tags_and_tailwind_classes_and_js_tabs_do_not_drop_body(self):
+        html = (
+            "<html><body>"
+            "<header><form><input type='search' name='q'><br><img src='logo.png'></form></header>"
+            "<div class='grid [--fd-header-height:0px] [--fd-sidebar-width:268px]'>"
+            "<section class='tabcontent' style='display:none'>"
+            "<p>SmartHotel360 has implemented a Hotel Management solution built on Azure Digital Twins.</p>"
+            "<p>Power feeds can be designated as primary or redundant in rack configurations.</p>"
+            "</section></div>"
+            "</body></html>"
+        )
+        page = extract_html(html)
+        self.assertIn("SmartHotel360 has implemented a Hotel Management solution", page["text"])
+        self.assertIn("Power feeds can be designated as primary or redundant", page["text"])
+
+    def test_fallback_to_raw_when_only_header_present_and_footer_license_kept(self):
+        html = (
+            "<html><body>"
+            "<header><p>Only header content exists on this minimal landing page for testing fallback.</p></header>"
+            "<footer>Permission is hereby granted, free of charge, to any person obtaining a copy</footer>"
+            "</body></html>"
+        )
+        page = extract_html(html)
+        self.assertIn("Only header content exists", page["text"])
+        out = apply_web({"id": "W1", "url": "https://example.com/doc", "title": "x",
+                         "license": "unknown", "license_status": "needs_review"}, page)
+        self.assertEqual(out["license"], "MIT")
+        self.assertEqual(out["license_status"], "clear")
+
+    def test_binary_and_pdf_guard_allows_json_and_blocks_pdf(self):
+        from radar.web import _detect_binary_response, safe_curl_fetch
+        self.assertIsNone(_detect_binary_response("Content-Type: application/json; charset=utf-8\r\n", b'{"ok":true}'))
+        self.assertIsNone(_detect_binary_response("Content-Type: text/plain\r\n", b"hello"))
+        self.assertIn("PDF", _detect_binary_response("Content-Type: application/pdf\r\n", b"%PDF-1.7"))
+        self.assertIn("PDF", _detect_binary_response("Content-Type: text/html\r\n", b"%PDF-1.4\n..."))
+        self.assertIn("二进制", _detect_binary_response("Content-Type: application/octet-stream\r\n", b"abc"))
+        self.assertIn("二进制", _detect_binary_response("Content-Type: text/html\r\n", b"abc\x00def"))
+
+        def fake_pdf_run(cmd, **kw):
+            Path(cmd[cmd.index("-D") + 1]).write_text("HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n", encoding="utf-8")
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"%PDF-1.7\n%binary")
+            return mock.Mock(returncode=0, stdout="200", stderr="")
+
+        with mock.patch("radar.web.resolve_public_url", return_value=("https://example.com/a.pdf", "93.184.216.34", "example.com", 443, None)), \
+                mock.patch("radar.web.subprocess.run", side_effect=fake_pdf_run):
+            text, status, err = safe_curl_fetch("https://example.com/a.pdf")
+        self.assertIsNone(text)
+        self.assertEqual(status, 200)
+        self.assertIn("PDF", err)
+
+    def test_draft_ignores_nav_for_covers_and_warns_on_pdf(self):
+        pack = load_pack(PACK)
+        html = (
+            "<html><head><title>工程日志工具</title></head><body>"
+            "<nav><a href='/bidding'>报价 投标 清单 BOQ</a></nav>"
+            "<main><p>施工日志与进度计划记录每日现场施工进度与隐蔽工程整改情况。</p></main>"
+            "</body></html>"
+        )
+        with mock.patch("radar.draft.fetch_text", return_value=(html, 200, None)):
+            payload, warnings, _ = draft_seeds_from_urls(pack, ["https://example.com/log"])
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(payload["sources"]), 1)
+        covers = payload["sources"][0]["covers"]
+        self.assertIn("M09", covers)
+        self.assertNotIn("M06", covers)
+
+        with mock.patch("radar.draft.fetch_text", return_value=(None, 200, "不支持直接抽取 PDF 二进制内容")):
+            payload2, warnings2, _ = draft_seeds_from_urls(pack, ["https://example.com/spec.pdf"])
+        self.assertEqual(len(payload2["sources"]), 0)
+        self.assertTrue(any("PDF" in w for w in warnings2))
+
+
 if __name__ == "__main__":
     unittest.main()

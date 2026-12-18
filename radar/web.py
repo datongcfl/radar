@@ -128,6 +128,38 @@ def _extract_location(header_text):
     return location
 
 
+_BINARY_CONTENT_TYPES = frozenset({
+    "application/octet-stream",
+    "application/zip",
+    "application/gzip",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+})
+
+
+def _extract_content_type(header_text):
+    """Return the last Content-Type media type (lowercased, without parameters)."""
+    ct = ""
+    for line in (header_text or "").splitlines():
+        if line.lower().startswith("content-type:"):
+            ct = line.split(":", 1)[1].split(";", 1)[0].strip().lower()
+    return ct
+
+
+def _detect_binary_response(header_text, raw_bytes):
+    """Return a Chinese error string when the response is PDF or binary, else None."""
+    ct = _extract_content_type(header_text)
+    if ct == "application/pdf" or raw_bytes.startswith(b"%PDF-"):
+        return "不支持直接抽取 PDF 二进制内容（请人工核对或提供 HTML 文档页）"
+    if ct.startswith(("image/", "audio/", "video/", "font/")) or ct in _BINARY_CONTENT_TYPES:
+        return "不支持的二进制内容类型: %s" % ct
+    if b"\x00" in raw_bytes[:1024]:
+        return "检测到二进制响应内容，跳过正文抽取"
+    return None
+
+
 def safe_curl_fetch(url, headers=None, timeout=20, max_bytes=MAX_FETCH_BYTES, max_redirects=5, ua=UA):
     """Fetch public http(s) text via curl without -L, disabling .curlrc (-q) and proxies (--noproxy '*'),
     stripping sensitive headers on cross-origin redirects, and pinning approved IP per hop via --resolve.
@@ -197,53 +229,176 @@ def safe_curl_fetch(url, headers=None, timeout=20, max_bytes=MAX_FETCH_BYTES, ma
                 return None, status, "HTTP %s" % status
             if body.exists() and body.stat().st_size > max_bytes:
                 return None, status, "响应体超过上限 (%d bytes)" % max_bytes
-            text = body.read_text(encoding="utf-8", errors="replace") if body.exists() else ""
+            hdr_text = hdr.read_text(encoding="utf-8", errors="replace") if hdr.exists() else ""
+            raw_bytes = body.read_bytes() if body.exists() else b""
+            bin_err = _detect_binary_response(hdr_text, raw_bytes)
+            if bin_err:
+                return None, status, bin_err
+            text = raw_bytes.decode("utf-8", errors="replace")
             return text, status, None
     return None, 0, "重定向次数超过上限 (%d)" % max_redirects
+
+
+_VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img",
+    "input", "link", "meta", "param", "source", "track", "wbr",
+})
+_HARD_SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
+_BOILERPLATE_TAGS = frozenset({"nav", "header", "footer", "aside", "form"})
+_BOILERPLATE_ROLES = frozenset({
+    "navigation", "banner", "contentinfo", "complementary", "search", "dialog",
+})
+_BLOCK_TAGS = frozenset({
+    "p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "dt", "dd", "tr",
+    "blockquote", "pre", "section", "article", "main", "div", "br", "hr",
+    "figcaption", "caption",
+})
+_CELL_TAGS = frozenset({"td", "th"})
+_COOKIE_TOKEN_RE = re.compile(
+    r"^(?:cookie[-_]?(?:banner|consent|notice|bar|popup|modal|overlay)|"
+    r"onetrust[-_].*|cc-window|gdpr[-_]?(?:banner|notice|modal)|"
+    r"consent[-_]?(?:banner|modal))$",
+    re.I,
+)
+_BOILERPLATE_QUOTE_RE = re.compile(
+    r"(skip to (?:main )?content|accept all cookies|manage cookies|"
+    r"cookie preferences|privacy policy|speak to a[n]? .+ expert|"
+    r"contact sales|talk to (?:sales|a .*expert)|please contact a representative|"
+    r"toggle navigation|all rights reserved|版权所有)",
+    re.I,
+)
+
+
+def _has_cookie_token(cls_val, id_val):
+    for raw in ("%s %s" % (cls_val or "", id_val or "")).split():
+        if "[" in raw or "--" in raw or ":" in raw:
+            continue
+        if _COOKIE_TOKEN_RE.match(raw):
+            return True
+    return False
 
 
 class _Extractor(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.title, self.desc, self.parts = [], "", []
+        self.title, self.desc = [], ""
         self.in_title = False
-        self.skip = 0
+        self.stack = []  # (tag, hard_skip, boilerplate_skip, is_main)
+        self.raw_chunks = []
+        self.body_chunks = []
+        self.main_chunks = []
+
+    def _hard_skip(self):
+        return any(item[1] for item in self.stack)
+
+    def _boilerplate_skip(self):
+        return any(item[2] for item in self.stack)
+
+    def _in_main(self):
+        return any(item[3] for item in self.stack)
+
+    def _emit(self, piece):
+        if self._hard_skip():
+            return
+        self.raw_chunks.append(piece)
+        if not self._boilerplate_skip():
+            self.body_chunks.append(piece)
+            if self._in_main():
+                self.main_chunks.append(piece)
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if tag == "title":
             self.in_title = True
-        elif tag == "meta":
+            return
+        if tag == "meta":
             name = (attrs.get("name") or attrs.get("property") or "").lower()
             if name in {"description", "og:description"} and not self.desc:
                 self.desc = attrs.get("content") or ""
-        elif tag in {"script", "style", "noscript", "svg"}:
-            self.skip += 1
+            return
+
+        role = (attrs.get("role") or "").strip().lower()
+        hard = tag in _HARD_SKIP_TAGS
+        boilerplate = (
+            tag in _BOILERPLATE_TAGS
+            or role in _BOILERPLATE_ROLES
+            or attrs.get("aria-hidden") == "true"
+            or (tag not in ("html", "body", "main", "article")
+                and _has_cookie_token(attrs.get("class"), attrs.get("id")))
+        )
+        is_main = (tag in ("main", "article") or role == "main") and not hard and not boilerplate
+        if tag not in _VOID_TAGS:
+            self.stack.append((tag, hard, boilerplate, is_main))
+        if tag in _BLOCK_TAGS:
+            self._emit("\n")
+        elif tag in _CELL_TAGS:
+            self._emit(" | ")
 
     def handle_endtag(self, tag):
         if tag == "title":
             self.in_title = False
-        elif tag in {"script", "style", "noscript", "svg"} and self.skip:
-            self.skip -= 1
+            return
+        if tag in _BLOCK_TAGS:
+            self._emit("\n")
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag:
+                del self.stack[i:]
+                break
 
     def handle_data(self, data):
-        if self.skip:
+        if self.in_title:
+            self.title.append(data.strip())
             return
-        (self.title if self.in_title else self.parts).append(data.strip())
+        if self._hard_skip():
+            return
+        cleaned = re.sub(r"[ \t\r\f\v\n]+", " ", data)
+        if cleaned:
+            self._emit(cleaned)
+
+
+def _clean_blocks(chunks):
+    raw = "".join(chunks)
+    lines = []
+    for line in raw.splitlines():
+        line = re.sub(r"[ \t\r\f\v]+", " ", line)
+        line = re.sub(r"\s*\|\s*(?:\|\s*)+", " | ", line)
+        line = line.strip(" |\t")
+        line = re.sub(r"\s+([,.;:!?，。！？；：])", r"\1", line)
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
 
 
 def _sentences(text):
-    """Chinese punctuation splits without spaces; English still needs a space."""
+    """Split block-by-block so headings/table rows never glue into one sentence."""
     out = []
-    for chunk in re.split(r"(?<=[。！？])", text or ""):
-        for part in re.split(r"(?<=[.!?])\s+", chunk):
-            part = part.strip()
-            if len(part) < 12:
-                continue
-            if len(part) > 240:
-                part = part[:240].rstrip() + "…"
-            out.append(part)
+    for block in (text or "").splitlines():
+        block = block.strip()
+        if len(block) < 12:
+            continue
+        for chunk in re.split(r"(?<=[。！？])", block):
+            for part in re.split(r"(?<=[.!?])\s+", chunk):
+                part = part.strip()
+                if len(part) < 12:
+                    continue
+                if len(part) > 240:
+                    part = part[:240].rstrip() + "…"
+                out.append(part)
     return out
+
+
+def is_boilerplate_quote(sentence):
+    """Return True for navigation/cookie/CTA noise or multi-column menu strips."""
+    s = (sentence or "").strip()
+    if not s:
+        return True
+    if _BOILERPLATE_QUOTE_RE.search(s):
+        return True
+    if s.count(" | ") >= 4:
+        segs = [seg.strip() for seg in s.split(" | ") if seg.strip()]
+        if segs and (sum(len(seg) for seg in segs) / len(segs)) < 18:
+            return True
+    return False
 
 
 def extract_html(html, max_chars=20000):
@@ -252,17 +407,25 @@ def extract_html(html, max_chars=20000):
         parser.feed(html or "")
     except Exception:
         pass
-    full_text = re.sub(r"\s+", " ", " ".join(parser.parts)).strip()
-    truncated = len(full_text) > max_chars
-    text = full_text[:max_chars]
-    quotes = []
-    if parser.desc and len(parser.desc) >= 20:
-        quotes.append(parser.desc[:240])
-    quotes.extend(_sentences(text)[:2])
+    main_text = _clean_blocks(parser.main_chunks)
+    body_text = _clean_blocks(parser.body_chunks)
+    raw_text = _clean_blocks(parser.raw_chunks)
+    chosen = main_text if len(main_text) >= 200 else (body_text or raw_text)
+    truncated = len(chosen) > max_chars
+    text = chosen[:max_chars]
+    license_text = raw_text[:max_chars]
+    sents = _sentences(text)
+    clean_sents = [s for s in sents if not is_boilerplate_quote(s)]
+    preferred = [s for s in clean_sents if 20 <= len(s) <= 220 and not s.endswith("…")]
+    pool = preferred or clean_sents or sents
+    quotes = list(dict.fromkeys(pool))[:3]
+    if not quotes and parser.desc and len(parser.desc.strip()) >= 20:
+        quotes.append(parser.desc.strip()[:240])
     return {"title": re.sub(r"\s+", " ", " ".join(parser.title)).strip(),
             "description": parser.desc.strip(), "text": text,
+            "license_text": license_text,
             "truncated": truncated,
-            "quotes": list(dict.fromkeys(quotes))[:3]}
+            "quotes": quotes}
 
 
 def detect_license(text, url=""):
@@ -488,7 +651,8 @@ def apply_web(source, page, status=200):
     if status == 200:
         out["access_status"] = "public"
     lic, lic_status, evidence = detect_license(
-        " ".join([page.get("title", ""), page.get("description", ""), page.get("text", "")]),
+        " ".join([page.get("title", ""), page.get("description", ""),
+                  page.get("license_text") or page.get("text", "")]),
         out.get("url", ""))
     if lic_status == "clear" and out.get("license_status") in (None, "", "unknown", "needs_review"):
         out["license"], out["license_status"] = lic, "clear"

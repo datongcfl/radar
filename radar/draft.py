@@ -9,7 +9,7 @@ from .adapters import CLEAR_LICENSES, _curl_json, infer_covers
 from .model import (RadarError, _default_artifact, _default_title, _infer_platform,
                     canonical_url, load_json)
 from .verify import _curl_text, _repo
-from .web import _sentences, detect_license, extract_html, fetch_text
+from .web import _sentences, detect_license, extract_html, fetch_text, is_boilerplate_quote
 
 
 def _today():
@@ -18,7 +18,8 @@ def _today():
 
 def _candidate_quotes(text, max_quotes=3):
     """Pick clean verbatim body sentences (40-180 chars preferred)."""
-    sents = _sentences(text)
+    raw_sents = _sentences(text)
+    sents = [s for s in raw_sents if not is_boilerplate_quote(s)] or raw_sents
     preferred = [s for s in sents if 40 <= len(s) <= 180 and not s.endswith("…")]
     pool = preferred or [s for s in sents if len(s) >= 20 and not s.endswith("…")]
     return list(dict.fromkeys(pool))[:max_quotes]
@@ -97,16 +98,21 @@ def _fetch_web_draft(url, timeout=20):
     if err:
         return None, err
     page = extract_html(html, max_chars=200000)
-    full_text = " ".join([page.get("title", ""), page.get("description", ""), page.get("text", "")])
-    lic, lic_status, _ = detect_license(full_text, url=url)
-    body_quotes = _candidate_quotes(page.get("text", ""))
+    body_text = page.get("text", "")
+    license_text = " ".join([
+        page.get("title", ""),
+        page.get("description", ""),
+        page.get("license_text") or body_text,
+    ])
+    lic, lic_status, _ = detect_license(license_text, url=url)
+    body_quotes = _candidate_quotes(body_text)
     return {
         "title": page.get("title") or _default_title(url),
         "stars": None,
         "license": lic,
         "license_status": lic_status,
-        "evidence_level": "docs" if len(page.get("text", "")) >= 300 else "metadata",
-        "text": full_text,
+        "evidence_level": "docs" if len(body_text) >= 300 else "metadata",
+        "text": body_text,
         "quotes": body_quotes,
         "http_status": status,
     }, None
