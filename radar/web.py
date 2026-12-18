@@ -250,7 +250,7 @@ _BOILERPLATE_ROLES = frozenset({
 })
 _BLOCK_TAGS = frozenset({
     "p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "dt", "dd", "tr",
-    "blockquote", "pre", "section", "article", "main", "div", "br", "hr",
+    "blockquote", "pre", "section", "article", "main", "div", "hr",
     "figcaption", "caption",
 })
 _CELL_TAGS = frozenset({"td", "th"})
@@ -284,16 +284,28 @@ class _Extractor(HTMLParser):
         super().__init__()
         self.title, self.desc = [], ""
         self.in_title = False
-        self.stack = []  # (tag, hard_skip, boilerplate_skip, is_main)
+        # (tag, hard_skip, boilerplate_skip, is_main, form_only, main_exclude)
+        self.stack = []
         self.raw_chunks = []
         self.body_chunks = []
         self.main_chunks = []
+        # Same as body_chunks but a bare <form> wrapper does not hide its content.
+        # Used only when the strict body comes out near-empty (ASP.NET-style pages
+        # that wrap the whole page in one <form>).
+        self.form_tolerant_chunks = []
 
     def _hard_skip(self):
         return any(item[1] for item in self.stack)
 
     def _boilerplate_skip(self):
         return any(item[2] for item in self.stack)
+
+    def _strict_boilerplate_skip(self):
+        """Boilerplate for a reason other than being inside a plain <form>."""
+        return any(item[2] and not item[4] for item in self.stack)
+
+    def _main_excluded(self):
+        return any(item[5] for item in self.stack)
 
     def _in_main(self):
         return any(item[3] for item in self.stack)
@@ -302,9 +314,11 @@ class _Extractor(HTMLParser):
         if self._hard_skip():
             return
         self.raw_chunks.append(piece)
+        if not self._strict_boilerplate_skip():
+            self.form_tolerant_chunks.append(piece)
         if not self._boilerplate_skip():
             self.body_chunks.append(piece)
-            if self._in_main():
+            if self._in_main() and not self._main_excluded():
                 self.main_chunks.append(piece)
 
     def handle_starttag(self, tag, attrs):
@@ -320,16 +334,24 @@ class _Extractor(HTMLParser):
 
         role = (attrs.get("role") or "").strip().lower()
         hard = tag in _HARD_SKIP_TAGS
-        boilerplate = (
-            tag in _BOILERPLATE_TAGS
-            or role in _BOILERPLATE_ROLES
+        other_boilerplate = (
+            role in _BOILERPLATE_ROLES
             or attrs.get("aria-hidden") == "true"
             or (tag not in ("html", "body", "main", "article")
                 and _has_cookie_token(attrs.get("class"), attrs.get("id")))
         )
+        # An <aside> callout or an article's own <header> inside <main>/<article>
+        # is real content: keep it verifiable, but do not auto-pick quotes from it.
+        main_exclude = (tag in ("aside", "header") and not other_boilerplate
+                        and self._in_main() and not self._boilerplate_skip())
+        boilerplate = (tag in _BOILERPLATE_TAGS and not main_exclude) or other_boilerplate
+        form_only = tag == "form" and not other_boilerplate
         is_main = (tag in ("main", "article") or role == "main") and not hard and not boilerplate
+        if tag == "br":
+            self._emit(" ")
+            return
         if tag not in _VOID_TAGS:
-            self.stack.append((tag, hard, boilerplate, is_main))
+            self.stack.append((tag, hard, boilerplate, is_main, form_only, main_exclude))
         if tag in _BLOCK_TAGS:
             self._emit("\n")
         elif tag in _CELL_TAGS:
@@ -436,6 +458,10 @@ def extract_html(html, max_chars=20000):
         pass
     main_text = _clean_blocks(parser.main_chunks)
     body_text = _clean_blocks(parser.body_chunks)
+    if len(body_text) < 200:
+        tolerant = _clean_blocks(parser.form_tolerant_chunks)
+        if len(tolerant) >= 200:
+            body_text = tolerant  # whole page wrapped in a <form>
     raw_text = _clean_blocks(parser.raw_chunks)
     chosen = main_text if len(main_text) >= 200 else body_text
     truncated = len(chosen) > max_chars

@@ -5,6 +5,7 @@
 - 对 `platform=web/docs` 的已选来源抓公开 HTML；
 - 用 stdlib `html.parser` 提取 title / meta description / 正文 / 短引用；
 - 自动跳过 `<nav>` / `<header>` / `<footer>` / `<aside>` / `<form>` / `aria-hidden="true"` / Cookie 横幅等样板区域，按块级标签与表格行列分隔输出；引文生成优先取 `<main>` / `<article>`，引用核验（`verify_text`）检查全部有效正文块（范围被截断时返回 `unknown`），并禁止跨标题、跨段落拼接引文通过核验；
+- 三个例外：`<main>` / `<article>` 内的 `<aside>` 提示框与文章自带 `<header>` 保留在核验正文里（但不自动选作引文）；整页包在一个 `<form>` 里、严格正文不足 200 字时，放开 `<form>` 这一层重新取正文（其中的导航、页脚、Cookie 横幅照样跳过）；`<br>` 只当句内换行（按一个空格），不算分段；
 - 全页仅含导航菜单或 CTA 样板文字时，不回退原文也不触发 `docs`，保持空引文与 `metadata`；
 - 从完整页面文本（含 `<footer>`）里做最小许可提示：MIT、Apache-2.0、GPL、AGPL、LGPL、MPL、BSD、Unlicense、CC0、proprietary；
 - 拦截 PDF（`application/pdf` / `%PDF-`）与二进制响应，保留 `access_status=public` 并标记 `web_extract_status=unsupported_format`，提示人工阅读或改用 HTML 文档页；
