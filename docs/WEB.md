@@ -4,10 +4,11 @@
 
 - 对 `platform=web/docs` 的已选来源抓公开 HTML；
 - 用 stdlib `html.parser` 提取 title / meta description / 正文 / 短引用；
-- 自动跳过 `<nav>` / `<header>` / `<footer>` / `<aside>` / `<form>` / `aria-hidden="true"` / Cookie 横幅等样板区域，优先取 `<main>` / `<article>`，按块级标签与表格行列分隔输出，避免标题/菜单/表格跨块拼接；
+- 自动跳过 `<nav>` / `<header>` / `<footer>` / `<aside>` / `<form>` / `aria-hidden="true"` / Cookie 横幅等样板区域，按块级标签与表格行列分隔输出；引文生成优先取 `<main>` / `<article>`，引用核验（`verify_text`）检查全部有效正文块（范围被截断时返回 `unknown`），并禁止跨标题、跨段落拼接引文通过核验；
+- 全页仅含导航菜单或 CTA 样板文字时，不回退原文也不触发 `docs`，保持空引文与 `metadata`；
 - 从完整页面文本（含 `<footer>`）里做最小许可提示：MIT、Apache-2.0、GPL、AGPL、LGPL、MPL、BSD、Unlicense、CC0、proprietary；
-- 拦截 PDF（`application/pdf` / `%PDF-`）与二进制响应，返回明确错误提示，不再输出乱码候选引文；
-- `radar draft` 仅基于清洗后的正文与标题推断 `covers`，不再被导航栏或页脚关键词误导；
+- 拦截 PDF（`application/pdf` / `%PDF-`）与二进制响应，保留 `access_status=public` 并标记 `web_extract_status=unsupported_format`，提示人工阅读或改用 HTML 文档页；
+- `radar draft` 网页自动推断 `covers` 仅读取去噪后的有效正文（不含 `<title>`），同时保留用户显式 `--covers`；
 - 更新 `quotes`、`quote_verified`（归一化子串校验）、`license`、`license_status`、`web_text_chars`、`last_seen`；
 - 默认不读 robots；加 `--respect-robots` 才检查。
 

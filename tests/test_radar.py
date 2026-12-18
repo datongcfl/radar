@@ -1467,10 +1467,103 @@ class TestWebCleanExtraction(unittest.TestCase):
             "</main></body></html>"
         )
         page = extract_html(html)
-        self.assertIn("Metering Matrix\nInlet metering is standard across all units.", page["text"])
+        self.assertIn("Metering Matrix\n\nInlet metering is standard across all units.", page["text"])
         self.assertIn("PX 4000 | Outlet Metered", page["text"])
         self.assertIn("PX 1000 | Input Metered", page["text"])
-        self.assertEqual(verify_quotes(["PX 4000 Outlet Metered"], page["text"]), "true")
+        self.assertEqual(verify_quotes(["PX 4000 Outlet Metered"], page["verify_text"]), "true")
+
+    def test_cross_block_splice_rejected_but_inline_tags_verified(self):
+        pad = "<p>" + ("Additional specification detail for body length. " * 10) + "</p>"
+        html_heading = "<html><body><main><h1>Outlet metering</h1><p>is standard.</p>" + pad + "</main></body></html>"
+        page_heading = extract_html(html_heading)
+        self.assertEqual(verify_quotes(["Outlet metering is standard."], page_heading["verify_text"]), "false")
+
+        html_paras = "<html><body><main><p>First paragraph sentence.</p><p>Second paragraph sentence.</p>" + pad + "</main></body></html>"
+        page_paras = extract_html(html_paras)
+        self.assertEqual(verify_quotes(["First paragraph sentence. Second paragraph sentence."], page_paras["verify_text"]), "false")
+
+        html_inline = "<html><body><main><p>Outlet <strong>metering</strong> is <a href='/spec'>standard</a>.</p></main></body></html>"
+        page_inline = extract_html(html_inline)
+        self.assertEqual(verify_quotes(["Outlet metering is standard."], page_inline["verify_text"]), "true")
+
+    def test_sibling_section_verified_when_article_over_200_chars_and_truncated_unknown(self):
+        from radar.verify import verify_source
+        article_body = "Primary article overview sentence with enough characters to exceed two hundred characters easily. " * 4
+        sibling_quote = "Exact sibling section quote for verification."
+        html = (
+            "<html><body>"
+            f"<article><p>{article_body}</p></article>"
+            f"<section><p>{sibling_quote}</p></section>"
+            "</body></html>"
+        )
+        with mock.patch("radar.verify.fetch_text", return_value=(html, 200, None)):
+            res = verify_source({"id": "S1", "platform": "web", "url": "https://example.com/doc",
+                                 "quotes": [sibling_quote]})
+        self.assertEqual(res["quote_verified"], "true")
+
+        page = extract_html(html, max_chars=250)
+        self.assertTrue(page["verify_truncated"])
+        out = apply_web({"id": "S1", "url": "https://example.com/doc", "quotes": [sibling_quote]}, page)
+        self.assertEqual(out["quote_verified"], "unknown")
+
+    def test_nav_and_cta_only_page_yields_empty_quotes_and_metadata(self):
+        pack = load_pack(PACK)
+        cta = "<p>Contact sales today to speak with our enterprise team.</p>" * 12
+        html = (
+            "<html><head><title>Vendor Landing</title></head><body>"
+            "<nav><a href='/a'>Products</a> <a href='/b'>Pricing</a></nav>"
+            f"{cta}"
+            "<footer>Permission is hereby granted, free of charge, to any person obtaining a copy</footer>"
+            "</body></html>"
+        )
+        page = extract_html(html)
+        self.assertEqual(page["quotes"], [])
+        with mock.patch("radar.draft.fetch_text", return_value=(html, 200, None)):
+            payload, warnings, _ = draft_seeds_from_urls(pack, ["https://example.com/cta-only"], covers=["M01"])
+        self.assertEqual(warnings, [])
+        self.assertEqual(payload["sources"][0]["quotes"], [])
+        self.assertEqual(payload["sources"][0]["evidence_level"], "metadata")
+        self.assertEqual(payload["sources"][0]["license"], "MIT")
+
+    def test_web_draft_title_alone_does_not_trigger_covers_but_explicit_covers_kept(self):
+        pack = load_pack(PACK)
+        html = (
+            "<html><head><title>BOQ 报价清单</title></head><body><main>"
+            "<p>日常巡检记录设备运行状态与现场维保工单闭环。</p>"
+            "</main></body></html>"
+        )
+        with mock.patch("radar.draft.fetch_text", return_value=(html, 200, None)):
+            auto_payload, _, _ = draft_seeds_from_urls(pack, ["https://example.com/patrol"])
+            explicit_payload, _, _ = draft_seeds_from_urls(pack, ["https://example.com/patrol"], covers=["M06"])
+        auto_covers = auto_payload["sources"][0]["covers"]
+        self.assertNotIn("M06", auto_covers)
+        self.assertIn("M13", auto_covers)
+        self.assertEqual(explicit_payload["sources"][0]["covers"], ["M06"])
+
+    def test_reachable_pdf_records_public_access_and_unsupported_format_in_report(self):
+        from radar.report import render_audit_html, render_report
+        pack = load_pack(PACK)
+        src_item = {"id": "PDF-1", "url": "https://example.com/manual.pdf", "platform": "web",
+                    "title": "Manual PDF", "status": "selected", "access_status": "public",
+                    "license": "unknown", "license_status": "needs_review",
+                    "evidence_level": "docs", "covers": ["M01"], "quotes": []}
+        with mock.patch("radar.web.fetch_text",
+                        return_value=(None, 200, "不支持直接抽取 PDF 二进制内容（请人工核对或提供 HTML 文档页）")):
+            out, warnings = enrich_web([src_item], limit=1)
+        self.assertEqual(out[0]["http_status"], 200)
+        self.assertEqual(out[0]["access_status"], "public")
+        self.assertEqual(out[0]["web_extract_status"], "unsupported_format")
+        self.assertTrue(warnings)
+
+        cov = compute_coverage(pack, out)
+        state = {"run_id": "r1", "title": "T", "created_at": "2026-12-18T00:00:00",
+                 "radar_version": "0.1", "options": {"web": True}}
+        md = render_report(pack, out, cov, state)
+        html_rep = render_audit_html(pack, out, cov, state)
+        self.assertIn("format=unsupported", md)
+        self.assertIn("人工阅读", md)
+        self.assertIn("格式不支持自动抽取", html_rep)
+        self.assertNotIn("网页读取失败", html_rep)
 
     def test_void_tags_and_tailwind_classes_and_js_tabs_do_not_drop_body(self):
         html = (
@@ -1487,15 +1580,16 @@ class TestWebCleanExtraction(unittest.TestCase):
         self.assertIn("SmartHotel360 has implemented a Hotel Management solution", page["text"])
         self.assertIn("Power feeds can be designated as primary or redundant", page["text"])
 
-    def test_fallback_to_raw_when_only_header_present_and_footer_license_kept(self):
+    def test_header_only_page_not_treated_as_body_and_footer_license_kept(self):
         html = (
             "<html><body>"
-            "<header><p>Only header content exists on this minimal landing page for testing fallback.</p></header>"
+            "<header><p>Only header navigation text exists on this minimal landing page.</p></header>"
             "<footer>Permission is hereby granted, free of charge, to any person obtaining a copy</footer>"
             "</body></html>"
         )
         page = extract_html(html)
-        self.assertIn("Only header content exists", page["text"])
+        self.assertEqual(page["text"], "")
+        self.assertEqual(page["quotes"], [])
         out = apply_web({"id": "W1", "url": "https://example.com/doc", "title": "x",
                          "license": "unknown", "license_status": "needs_review"}, page)
         self.assertEqual(out["license"], "MIT")

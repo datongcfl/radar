@@ -264,6 +264,7 @@ _BOILERPLATE_QUOTE_RE = re.compile(
     r"(skip to (?:main )?content|accept all cookies|manage cookies|"
     r"cookie preferences|privacy policy|speak to a[n]? .+ expert|"
     r"contact sales|talk to (?:sales|a .*expert)|please contact a representative|"
+    r"request a demo|book a demo|get a quote|subscribe to our newsletter|"
     r"toggle navigation|all rights reserved|版权所有)",
     re.I,
 )
@@ -366,7 +367,7 @@ def _clean_blocks(chunks):
         line = re.sub(r"\s+([,.;:!?，。！？；：])", r"\1", line)
         if line:
             lines.append(line)
-    return "\n".join(lines)
+    return "\n\n".join(lines)
 
 
 def _sentences(text):
@@ -401,6 +402,23 @@ def is_boilerplate_quote(sentence):
     return False
 
 
+def non_boilerplate_text(text):
+    """Drop boilerplate/CTA sentences from block-separated text without touching normal content."""
+    kept_blocks = []
+    for block in re.split(r"\r?\n[ \t]*\r?\n+", text or ""):
+        block = block.strip()
+        if not block:
+            continue
+        sents = _sentences(block)
+        if sents:
+            kept_sents = [s for s in sents if not is_boilerplate_quote(s)]
+            if kept_sents:
+                kept_blocks.append(" ".join(kept_sents))
+        elif not is_boilerplate_quote(block):
+            kept_blocks.append(block)
+    return "\n\n".join(kept_blocks)
+
+
 def extract_html(html, max_chars=20000):
     parser = _Extractor()
     try:
@@ -410,19 +428,26 @@ def extract_html(html, max_chars=20000):
     main_text = _clean_blocks(parser.main_chunks)
     body_text = _clean_blocks(parser.body_chunks)
     raw_text = _clean_blocks(parser.raw_chunks)
-    chosen = main_text if len(main_text) >= 200 else (body_text or raw_text)
+    chosen = main_text if len(main_text) >= 200 else body_text
     truncated = len(chosen) > max_chars
     text = chosen[:max_chars]
+    verify_text = body_text[:max_chars]
+    verify_truncated = len(body_text) > max_chars
     license_text = raw_text[:max_chars]
-    sents = _sentences(text)
-    clean_sents = [s for s in sents if not is_boilerplate_quote(s)]
+    clean_sents = [s for s in _sentences(text) if not is_boilerplate_quote(s)]
+    if not clean_sents and len(main_text) >= 200 and body_text:
+        clean_sents = [s for s in _sentences(verify_text) if not is_boilerplate_quote(s)]
     preferred = [s for s in clean_sents if 20 <= len(s) <= 220 and not s.endswith("…")]
-    pool = preferred or clean_sents or sents
+    pool = preferred or clean_sents
     quotes = list(dict.fromkeys(pool))[:3]
-    if not quotes and parser.desc and len(parser.desc.strip()) >= 20:
-        quotes.append(parser.desc.strip()[:240])
+    desc = parser.desc.strip()
+    if (not quotes and non_boilerplate_text(body_text)
+            and len(desc) >= 20 and not is_boilerplate_quote(desc)):
+        quotes.append(desc[:240])
     return {"title": re.sub(r"\s+", " ", " ".join(parser.title)).strip(),
-            "description": parser.desc.strip(), "text": text,
+            "description": desc, "text": text,
+            "verify_text": verify_text,
+            "verify_truncated": verify_truncated,
             "license_text": license_text,
             "truncated": truncated,
             "quotes": quotes}
@@ -601,17 +626,27 @@ def _contains(page, quote):
     return False
 
 
+def _split_verify_blocks(text):
+    """Split on blank-line block boundaries so cross-block splices never verify."""
+    blocks = []
+    for raw in re.split(r"\r?\n[ \t]*\r?\n+", text or ""):
+        normed = _norm(raw)
+        if normed:
+            blocks.append(normed)
+    return blocks
+
+
 def verify_quotes(quotes, text, truncated=False):
-    """Return true/false/unknown by normalized substring match."""
+    """Return true/false/unknown by normalized block-scoped substring match."""
     quotes = [q for q in (quotes or []) if q and q.strip()]
     if not quotes:
         return "unknown"
-    page = _norm(text)
-    if all(_contains(page, _norm(q)) for q in quotes):
+    blocks = _split_verify_blocks(text)
+    if all(any(_contains(block, _norm(q)) for block in blocks) for q in quotes):
         return "true"
     if truncated:
         return "unknown"
-    if len(page) >= 300:
+    if sum(len(b) for b in blocks) >= 300:
         return "false"
     return "unknown"
 
@@ -631,10 +666,11 @@ def apply_web(source, page, status=200):
     out["quotes"] = list(old) if old else list(dict.fromkeys(extracted))[:5]
     # Same scope as verify.source_text(): body text only. A sentence that only
     # appears in <title> or meta description is not body evidence.
-    page_text = page.get("text", "")
+    verify_body = page["verify_text"] if "verify_text" in page else page.get("text", "")
+    verify_trunc = bool(page["verify_truncated"]) if "verify_truncated" in page else bool(page.get("truncated", False))
     if old:
         out["quote_verified"] = verify_quotes(
-            old, page_text, truncated=bool(page.get("truncated", False)))
+            old, verify_body, truncated=verify_trunc)
         out["quote_verified_by"] = "web"
         out["quote_verified_this_run"] = True
     else:
@@ -684,6 +720,16 @@ def robots_allowed(url, timeout=10):
     return parser.can_fetch(UA, url)
 
 
+def is_unsupported_format_error(err):
+    """Return True when a reachable HTTP 200 resource is PDF/binary rather than unreachable."""
+    msg = str(err or "")
+    return msg.startswith((
+        "不支持直接抽取 PDF",
+        "不支持的二进制内容类型",
+        "检测到二进制响应内容",
+    ))
+
+
 def enrich_web(sources, limit=5, timeout=20, respect_robots=False):
     out, warnings = [], []
     count = 0
@@ -706,8 +752,12 @@ def enrich_web(sources, limit=5, timeout=20, respect_robots=False):
             item = dict(src)
             item["web_error"] = err[:240]
             item["http_status"] = status
-            item["access_status"] = {401: "login_required", 403: "blocked",
-                                     404: "deleted"}.get(status, "unreachable")
+            if status == 200 and is_unsupported_format_error(err):
+                item["access_status"] = "public"
+                item["web_extract_status"] = "unsupported_format"
+            else:
+                item["access_status"] = {401: "login_required", 403: "blocked",
+                                         404: "deleted"}.get(status, "unreachable")
             warnings.append("%s: %s" % (src.get("id"), err[:160]))
             out.append(item)
             count += 1

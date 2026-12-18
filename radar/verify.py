@@ -9,7 +9,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .model import canonical_url
-from .web import MAX_FETCH_BYTES, extract_html, fetch_text, safe_curl_fetch, verify_quotes
+from .web import (MAX_FETCH_BYTES, extract_html, fetch_text,
+                  is_unsupported_format_error, safe_curl_fetch, verify_quotes)
 
 UA = "radar-mvp/1.1.0"
 
@@ -89,7 +90,8 @@ def source_text(src, timeout=20):
     text, status, err = fetch_text(url, timeout=timeout)
     if err:
         return None, status, err
-    return extract_html(text, max_chars=200000)["text"], status, None
+    page = extract_html(text, max_chars=200000)
+    return page.get("verify_text") or page.get("text", ""), status, None
 
 
 def verify_source(src, timeout=20):
@@ -101,6 +103,10 @@ def verify_source(src, timeout=20):
     if err:
         out["quote_verified"] = "unknown"
         out["quote_verify_error"] = err[:200]
+        if status == 200 and is_unsupported_format_error(err):
+            out["http_status"] = status
+            out["access_status"] = "public"
+            out["web_extract_status"] = "unsupported_format"
         return out
     out["quote_verified"] = verify_quotes(
         src.get("quotes") or [], text, truncated=(len(text or "") >= 200000))
