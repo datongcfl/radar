@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit
 
-from .model import LEVELS, level_for_source, normalized_host
+from .model import LEVELS, is_caption_source, level_for_source, source_host
 
 # 存在性阶梯（existence ladder），不是质量排序：production 只证明“东西存在”，
 # 不证明“工程质量更好”。质量判断另看测试/文档/维护/边界。
@@ -18,7 +18,7 @@ def _pick_strongest(sources):
 
 
 def _host(src):
-    return normalized_host(src.get("url", ""))
+    return source_host(src.get("url", ""))
 
 
 def _row(item, kind, sources):
@@ -28,8 +28,9 @@ def _row(item, kind, sources):
         level = max((level_for_source(s) for s in matched), key=lambda x: LEVELS[x])
     evidence = [s for s in matched if LEVELS[level_for_source(s)] >= LEVELS["evidence"]]
     independent = len({_host(s) for s in evidence if _host(s)})
+    # Captions (YouTube) are evidence at most and never the second verified host.
     verified = [s for s in evidence if s.get("quote_verified") == "true"
-                and s.get("quote_verified_by") == "web"]
+                and s.get("quote_verified_by") == "web" and not is_caption_source(s)]
     verified_hosts = len({_host(s) for s in verified if _host(s)})
     # Strong needs two independent hosts that were verified in this run/seed.
     if level == "strong" and (len(verified) < 2 or verified_hosts < 2):

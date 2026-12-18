@@ -72,6 +72,86 @@ def normalized_host(url):
     return host
 
 
+# The same X post or YouTube video can be reached through several hosts.
+# Every subdomain of these counts (m., mobile., api., d., music., ...).
+_X_ROOT_HOSTS = ("x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com")
+_YT_ROOT_HOSTS = ("youtube.com", "youtube-nocookie.com")
+_X_STATUS_PATH = re.compile(r"^/([A-Za-z0-9_]{1,20}|i(?:/web)?)/status(?:es)?/(\d{5,25})(?:/|$)")
+_YT_VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+# 11-character path words under /embed/ and /v/ that are players, not videos.
+_YT_NOT_AN_ID = frozenset({"videoseries", "live_stream"})
+
+
+def _under(host, roots):
+    return any(host == r or host.endswith("." + r) for r in roots)
+
+
+def _is_x_host(host):
+    return _under(host, _X_ROOT_HOSTS)
+
+
+def _is_youtube_host(host):
+    return host == "youtu.be" or _under(host, _YT_ROOT_HOSTS)
+
+
+def link_ref(url):
+    """('x', post_id, handle) / ('youtube', video_id, None) for a link to one post or video.
+
+    The single place where X and YouTube links are parsed: deduplication,
+    independent-source counting and the readers all go through it, so a link
+    cannot be one thing for identity and another for reading.
+    A link that names two different videos (repeated or conflicting v=) is not
+    a link to one video and gives None.
+    """
+    parts = urlsplit(str(url or "").strip())
+    if parts.scheme.lower() not in ("http", "https"):
+        return None
+    host = normalized_host(url)
+    path = parts.path or ""
+    if _is_x_host(host):
+        mm = _X_STATUS_PATH.match(path)
+        if not mm:
+            return None
+        handle = mm.group(1)
+        return ("x", mm.group(2), "i" if handle.startswith("i/") else handle)
+    if not _is_youtube_host(host):
+        return None
+    segs = [seg for seg in path.split("/") if seg]
+    named = [v for k, v in parse_qsl(parts.query, keep_blank_values=True) if k == "v"]
+    vid = None
+    if host == "youtu.be":
+        vid = segs[0] if segs else None
+    elif segs[:1] == ["watch"]:
+        vid = named[0] if named else None
+    elif len(segs) >= 2 and segs[0] in {"shorts", "live", "embed", "v"}:
+        vid = segs[1]
+    if not vid or not _YT_VIDEO_ID.match(vid) or vid in _YT_NOT_AN_ID:
+        return None
+    if any(v != vid for v in named):
+        return None
+    return ("youtube", vid, None)
+
+
+def link_identity(url):
+    """('x', post_id) / ('youtube', video_id) for a link to one post or video, else None.
+
+    Identity is the post or video id, not the host or the handle in the path:
+    x.com, twitter.com, mobile and mirror links to one post are one source.
+    """
+    ref = link_ref(url)
+    return ref[:2] if ref else None
+
+
+def source_host(url):
+    """Host used to count independent sources: mirrors and alternate domains fold into one."""
+    host = normalized_host(url)
+    if _is_x_host(host):
+        return "x.com"
+    if _is_youtube_host(host):
+        return "youtube.com"
+    return host
+
+
 def valid_quotes(quotes):
     """Return non-empty string quotes only."""
     return [q.strip() for q in (quotes or []) if isinstance(q, str) and q.strip()]
@@ -85,6 +165,10 @@ def canonical_url(url):
     """Canonicalize for dedup: scheme, netloc (port), query order, tracking."""
     if not url:
         return ""
+    ident = link_identity(url)
+    if ident:
+        return ("https://x.com/i/status/%s" if ident[0] == "x"
+                else "https://youtube.com/watch?v=%s") % ident[1]
     parts = urlsplit(url.strip())
     host = (parts.hostname or "").lower()
     if host.startswith("www."):
@@ -260,6 +344,31 @@ def enforce_web_verification(sources):
     return sources
 
 
+def _is_caption_host(host):
+    return _is_youtube_host(host)
+
+
+def is_caption_source(src):
+    """YouTube 来源读到的是字幕（机器听写或人工字幕），不是页面原文。
+
+    按 URL 判断，不靠可以被改掉的字段：字幕来源自己最高 evidence，也不能
+    充当把别的来源抬到 strong / high 的“第二个独立来源”。
+    """
+    return (src.get("source_kind") == "youtube_captions"
+            or _is_caption_host(normalized_host(src.get("url", ""))))
+
+
+def source_label(src):
+    """Platform plus the source-type mark, for reports."""
+    label = src.get("platform") or "web"
+    if is_caption_source(src):
+        kind = {"auto": "机器字幕", "manual": "人工字幕"}.get(src.get("caption_kind"), "字幕")
+        return "%s·%s" % (label, kind)
+    if src.get("source_kind") == "x_post":
+        return "%s·X帖" % label
+    return label
+
+
 def level_for_source(src):
     if src.get("status") == "rejected":
         return "none"
@@ -273,7 +382,7 @@ def level_for_source(src):
         # Strong requires machine verification, not a human declaration.
         if verified == "false":
             return "mention"
-        if verified == "true" and by == "web":
+        if verified == "true" and by == "web" and not is_caption_source(src):
             return "strong"
         return "evidence"
     if has_quote and ev in {"readme", "docs"}:

@@ -160,9 +160,13 @@ def _detect_binary_response(header_text, raw_bytes):
     return None
 
 
-def safe_curl_fetch(url, headers=None, timeout=20, max_bytes=MAX_FETCH_BYTES, max_redirects=5, ua=UA):
+def safe_curl_fetch(url, headers=None, timeout=20, max_bytes=MAX_FETCH_BYTES, max_redirects=5, ua=UA,
+                    data=None):
     """Fetch public http(s) text via curl without -L, disabling .curlrc (-q) and proxies (--noproxy '*'),
     stripping sensitive headers on cross-origin redirects, and pinning approved IP per hop via --resolve.
+
+    data (str) turns the request into a POST with that body. A POST goes through
+    the same URL/DNS checks but never follows a redirect.
     """
     current = str(url or "").strip()
     active_headers = list(headers or [])
@@ -204,6 +208,10 @@ def safe_curl_fetch(url, headers=None, timeout=20, max_bytes=MAX_FETCH_BYTES, ma
                 cmd += ["--resolve", "%s:%d:%s" % (host, port, approved_ip)]
             for h in active_headers:
                 cmd += ["-H", h]
+            if data is not None:
+                post = Path(tmp) / "post.bin"
+                post.write_text(str(data), encoding="utf-8")
+                cmd += ["--data-binary", "@%s" % post]
             cmd.append(norm_url)
             try:
                 proc = subprocess.run(
@@ -219,6 +227,8 @@ def safe_curl_fetch(url, headers=None, timeout=20, max_bytes=MAX_FETCH_BYTES, ma
             if proc.returncode != 0:
                 return None, status, (proc.stderr or "curl exit %s" % proc.returncode).strip()[:240]
             if status in (301, 302, 303, 307, 308):
+                if data is not None:
+                    return None, status, "HTTP %s：POST 请求不跟随重定向" % status
                 hdr_text = hdr.read_text(encoding="utf-8", errors="replace") if hdr.exists() else ""
                 loc = _extract_location(hdr_text)
                 if not loc:
@@ -882,6 +892,8 @@ def apply_web(source, page, status=200):
     out["http_status"] = status
     if status == 200:
         out["access_status"] = "public"
+    if page.get("no_license_scan"):
+        return out  # a post or a caption track says nothing about a code license
     lic, lic_status, evidence = detect_license(
         " ".join([page.get("title", ""), page.get("description", ""),
                   page.get("license_text") or page.get("text", "")]),
@@ -944,7 +956,19 @@ def enrich_web(sources, limit=5, timeout=20, respect_robots=False):
             out.append(item)
             count += 1
             continue
-        text, status, err = fetch_text(src.get("url", ""), timeout=timeout)
+        from .readers import (link_access_status, link_kind, link_page,  # lazy: readers imports this module
+                              read_link)
+        url = src.get("url", "")
+        page = None
+        if link_kind(url):
+            # X post / YouTube captions: a static page fetch would only see a JS shell.
+            info, status, err = read_link(url, timeout=timeout)
+            if info and not err:
+                page = link_page(info)
+            elif not err:
+                err = "没读到"
+        else:
+            text, status, err = fetch_text(url, timeout=timeout)
         if err:
             item = dict(src)
             item["web_error"] = err[:240]
@@ -952,6 +976,15 @@ def enrich_web(sources, limit=5, timeout=20, respect_robots=False):
             if status == 200 and is_unsupported_format_error(err):
                 item["access_status"] = "public"
                 item["web_extract_status"] = "unsupported_format"
+            elif link_kind(url):
+                # A post or video that answers but has nothing to read (no captions,
+                # no text body) is still public; only a real failure is unreachable.
+                item.pop("web_extract_status", None)
+                item["access_status"] = link_access_status(status, err)
+                # Nothing was read, so nothing was verified in this run.
+                item["quote_verified"] = "unknown"
+                item["quote_verified_by"] = None
+                item["quote_verified_this_run"] = False
             else:
                 item.pop("web_extract_status", None)
                 item["access_status"] = {401: "login_required", 403: "blocked",
@@ -960,6 +993,11 @@ def enrich_web(sources, limit=5, timeout=20, respect_robots=False):
             out.append(item)
             count += 1
             continue
-        out.append(apply_web(src, extract_html(text), status=status))
+        if page is not None:
+            item = apply_web(src, page, status=status)
+            item.update(info.get("marks") or {})
+            out.append(item)
+        else:
+            out.append(apply_web(src, extract_html(text), status=status))
         count += 1
     return out, warnings

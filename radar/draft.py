@@ -8,6 +8,7 @@ from datetime import datetime
 from .adapters import CLEAR_LICENSES, _curl_json, infer_covers
 from .model import (RadarError, _default_artifact, _default_title, _infer_platform,
                     canonical_url, load_json)
+from .readers import candidate_quotes, link_kind, read_link
 from .verify import _curl_text, _repo
 from .web import (_sentences, detect_license, extract_html, fetch_text,
                   is_boilerplate_quote, non_boilerplate_text)
@@ -124,11 +125,48 @@ def _fetch_web_draft(url, timeout=20):
     }, None
 
 
+_LINK_LIMITS = {
+    "x": "X 帖子正文（经公开镜像 %s 读取，未登录）；draft 自动生成：请人工确认 covers、quotes 与 evidence_level",
+    "auto": "YouTube 机器字幕（听写可能有错字）：最高 evidence，不能 strong；引用前请对照视频确认原话",
+    "manual": "YouTube 人工字幕：字幕来源最高 evidence，不能 strong；draft 自动生成，请人工确认 covers 与 quotes",
+}
+
+
+def _fetch_link_draft(url, pack, covers=None, timeout=20):
+    """X post or YouTube captions, read by link type (radar.readers)."""
+    info, status, err = read_link(url, timeout=timeout, want_date=True)
+    if err or not info:
+        return None, err or "没读到"
+    wanted = set(covers or [])
+    keywords = []
+    for item in pack["modules"] + pack["subsystems"]:
+        if not wanted or item["id"] in wanted:
+            keywords += [item["name"]] + list(item.get("keywords", []))
+    marks = dict(info.get("marks") or {})
+    limit = _LINK_LIMITS["x"] % marks.get("read_via", "") if info["kind"] == "x" else \
+        _LINK_LIMITS[marks.get("caption_kind", "auto")]
+    return {
+        "title": info["title"],
+        "stars": None,
+        "license": "unknown",
+        "license_status": "needs_review",
+        "evidence_level": "docs",
+        "text": info["text"],
+        "quotes": candidate_quotes(info, keywords=keywords),
+        "http_status": status or 200,
+        "language": info.get("language") or "",
+        "marks": marks,
+        "limitations": limit,
+    }, None
+
+
 def draft_source(url, pack, source_id, covers=None, token=None, gitee_token=None, timeout=20):
     """Build a review-ready seed draft from a URL using stdlib/curl only."""
     platform = _infer_platform(url)
     info, err = None, None
-    if platform == "github" and _repo(url):
+    if link_kind(url):
+        info, err = _fetch_link_draft(url, pack, covers=covers, timeout=timeout)
+    elif platform == "github" and _repo(url):
         info, err = _fetch_github_draft(url, token=token, timeout=timeout)
     elif platform == "gitee" and _repo(url):
         info, err = _fetch_gitee_draft(url, gitee_token=gitee_token, timeout=timeout)
@@ -169,6 +207,12 @@ def draft_source(url, pack, source_id, covers=None, token=None, gitee_token=None
     }
     if info.get("stars") is not None:
         out["stars"] = info["stars"]
+    if info.get("marks"):
+        # Source-type marks: x_post / youtube_captions (+ caption_kind, author, date...).
+        out.update(info["marks"])
+        out["limitations"] = info["limitations"]
+        if info.get("language"):
+            out["language"] = info["language"]
     return out, None
 
 

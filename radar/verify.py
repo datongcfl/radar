@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .model import canonical_url
+from .readers import link_kind, link_marks, read_link
 from .web import (MAX_FETCH_BYTES, extract_html, fetch_text,
                   is_unsupported_format_error, safe_curl_fetch, verify_quotes)
 
@@ -43,6 +44,12 @@ def source_text(src, timeout=20):
     """Best-effort text for a source. Returns (text, status, error)."""
     url = src.get("url", "")
     platform = src.get("platform")
+    if link_kind(url):
+        # X post / YouTube captions: read by link type, whatever platform the seed says.
+        info, status, err = read_link(url, timeout=timeout)
+        if err or not info:
+            return None, status, err or "没读到"
+        return info["text"], status or 200, None
     if platform == "github":
         repo = _repo(url)
         if not repo:
@@ -109,13 +116,20 @@ def verify_source(src, timeout=20):
             out["web_extract_status"] = "unsupported_format"
         else:
             out.pop("web_extract_status", None)
+            hint = getattr(err, "access", None)
+            if hint and link_kind(src.get("url", "")):
+                # X / YouTube link that answered but had nothing to read, or wants a login.
+                out["http_status"] = status
+                out["access_status"] = hint
         return out
     out.pop("quote_verify_error", None)
     out.pop("web_extract_status", None)
     out.pop("web_error", None)
-    out["quote_verified"] = verify_quotes(
-        src.get("quotes") or [], text, truncated=(len(text or "") >= 200000))
+    # Web pages are cut at 200000 chars; a post or a caption track is read whole.
+    cut = len(text or "") >= 200000 and not link_kind(src.get("url", ""))
+    out["quote_verified"] = verify_quotes(src.get("quotes") or [], text, truncated=cut)
     out["quote_verify_chars"] = len(text or "")
+    out.update(link_marks(src.get("url", "")))
     return out
 
 
