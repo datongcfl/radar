@@ -6,6 +6,7 @@ import json
 import os
 import re
 import uuid
+from collections import namedtuple
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
@@ -233,6 +234,43 @@ def _is_host(host, domain):
     return host == domain or host.endswith("." + domain)
 
 
+RepoRef = namedtuple("RepoRef", "platform owner repo subkind subpath")
+
+
+def parse_repo_ref(url):
+    """Parse a GitHub/Gitee repository reference, or return None.
+
+    Only the exact host (or a subdomain) counts, so evilgithub.com is rejected.
+    A trailing .git is stripped without touching names like my.github-tool.
+    subkind is 'root', 'blob' (subpath is (ref, file_path)) or 'other'
+    (issues/pull/releases/discussions/..., subpath is the remaining path).
+    """
+    try:
+        parts = urlsplit(str(url or "").strip())
+        host = (parts.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return None
+    if _is_host(host, "github.com"):
+        platform = "github"
+    elif _is_host(host, "gitee.com"):
+        platform = "gitee"
+    else:
+        return None
+    path = [p for p in (parts.path or "").split("/") if p]
+    if len(path) < 2:
+        return None
+    owner, repo = path[0], path[1]
+    if repo.endswith(".git"):
+        repo = repo.removesuffix(".git")
+    if not owner or not repo:
+        return None
+    if len(path) == 2:
+        return RepoRef(platform, owner, repo, "root", "")
+    if path[2] == "blob" and len(path) >= 5:
+        return RepoRef(platform, owner, repo, "blob", (path[3], "/".join(path[4:])))
+    return RepoRef(platform, owner, repo, "other", "/".join(path[2:]))
+
+
 def _infer_platform(url):
     host = (urlsplit(url).hostname or "").lower()
     if _is_host(host, "github.com"):
@@ -243,18 +281,19 @@ def _infer_platform(url):
         return "npm"
     if _is_host(host, "pypi.org"):
         return "pypi"
-    if _is_host(host, "openproject.org") or _is_host(host, "readthedocs.io"):
+    if _is_host(host, "readthedocs.io"):
         return "docs"
     return "web"
 
 
 def _default_title(url):
+    ref = parse_repo_ref(url)
+    if ref and ref.platform == "github":
+        return "%s/%s" % (ref.owner, ref.repo)
     parts = urlsplit(url)
     path = [p for p in parts.path.split("/") if p]
     if not path:
         return parts.hostname or url
-    if parts.hostname and parts.hostname.endswith("github.com") and len(path) >= 2:
-        return "%s/%s" % (path[0], path[1])
     return path[-1].replace("-", " ").replace("_", " ")
 
 

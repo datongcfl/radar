@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .model import LEVELS
+from .model import LEVELS, canonical_url
 
 
 def _load(run):
@@ -25,8 +25,8 @@ def diff_runs(old, new, out=None):
     new_cov, new_src, new_state = _load(new)
     same_pack = old_state.get("pack") == new_state.get("pack")
     old_rows, new_rows = _rows(old_cov), _rows(new_cov)
-    old_map = {s.get("url"): s.get("id") for s in old_src}
-    new_map = {s.get("url"): s.get("id") for s in new_src}
+    old_map = {canonical_url(s.get("url", "")): s.get("id") for s in old_src}
+    new_map = {canonical_url(s.get("url", "")): s.get("id") for s in new_src}
     old_urls = set(old_map)
     new_urls = set(new_map)
     lines = ["# 雷达 Diff", "",

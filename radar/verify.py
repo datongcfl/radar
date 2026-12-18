@@ -2,13 +2,9 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import tempfile
 from datetime import datetime
-from pathlib import Path
-from urllib.parse import urlsplit
 
-from .model import canonical_url
+from .model import parse_repo_ref
 from .readers import link_kind, link_marks, read_link
 from .web import (MAX_FETCH_BYTES, UA, extract_html, fetch_text,
                   is_unsupported_format_error, safe_curl_fetch, verify_quotes)
@@ -19,18 +15,17 @@ def _now():
 
 
 def _repo(url):
-    parts = urlsplit(url)
-    path = [p for p in parts.path.split("/") if p]
-    if len(path) < 2:
+    ref = parse_repo_ref(url)
+    if not ref or ref.subkind == "other":
         return None
-    return path[0], path[1].replace(".git", "")
+    return ref.owner, ref.repo
 
 
 def _github_file(url):
-    parts = urlsplit(url)
-    path = [p for p in parts.path.split("/") if p]
-    if len(path) >= 5 and path[2] == "blob":
-        return path[0], path[1], path[3], "/".join(path[4:])
+    ref = parse_repo_ref(url)
+    if ref and ref.platform == "github" and ref.subkind == "blob":
+        branch, path = ref.subpath
+        return ref.owner, ref.repo, branch, path
     return None
 
 
@@ -49,49 +44,48 @@ def source_text(src, timeout=20):
             return None, status, err or "没读到"
         return info["text"], status or 200, None
     if platform == "github":
-        repo = _repo(url)
-        if not repo:
-            return None, 0, "无法解析 GitHub repo"
-        headers = ["Accept: application/vnd.github.raw"]
-        import os
-        if os.environ.get("GITHUB_TOKEN"):
-            headers.append("Authorization: Bearer %s" % os.environ["GITHUB_TOKEN"])
-        file_ref = _github_file(url)
-        if file_ref:
-            owner, repo_name, branch, path = file_ref
-            return _curl_text(
-                "https://api.github.com/repos/%s/%s/contents/%s?ref=%s" % (
-                    owner, repo_name, path, branch),
+        ref = parse_repo_ref(url)
+        if ref and ref.platform == "github" and ref.subkind in ("root", "blob"):
+            repo = (ref.owner, ref.repo)
+            headers = ["Accept: application/vnd.github.raw"]
+            import os
+            if os.environ.get("GITHUB_TOKEN"):
+                headers.append("Authorization: Bearer %s" % os.environ["GITHUB_TOKEN"])
+            if ref.subkind == "blob":
+                branch, path = ref.subpath
+                return _curl_text(
+                    "https://api.github.com/repos/%s/%s/contents/%s?ref=%s" % (
+                        repo[0], repo[1], path, branch),
+                    headers=headers, timeout=timeout)
+            readme, status, err = _curl_text(
+                "https://api.github.com/repos/%s/%s/readme" % repo,
                 headers=headers, timeout=timeout)
-        readme, status, err = _curl_text(
-            "https://api.github.com/repos/%s/%s/readme" % repo,
-            headers=headers, timeout=timeout)
-        meta, _, _ = _curl_text(
-            "https://api.github.com/repos/%s/%s" % repo,
-            headers=["Accept: application/vnd.github+json"] + ([headers[-1]] if len(headers) > 1 else []),
-            timeout=timeout)
-        desc = ""
-        try:
-            desc = json.loads(meta or "{}").get("description") or ""
-        except Exception:
-            desc = ""
-        text = "\n".join(x for x in (readme or "", desc) if x)
-        if text:
-            return text, status or 200, None
-        return None, status, err or "GitHub README/description 为空"
-    if platform == "gitee":
-        repo = _repo(url)
-        if not repo:
-            return None, 0, "无法解析 Gitee repo"
-        last = None
-        for branch in ("main", "master"):
-            text, status, err = _curl_text(
-                "https://gitee.com/%s/%s/raw/%s/README.md" % (repo[0], repo[1], branch),
+            meta, _, _ = _curl_text(
+                "https://api.github.com/repos/%s/%s" % repo,
+                headers=["Accept: application/vnd.github+json"] + ([headers[-1]] if len(headers) > 1 else []),
                 timeout=timeout)
-            if not err:
-                return text, status, None
-            last = (text, status, err)
-        return last
+            desc = ""
+            try:
+                desc = json.loads(meta or "{}").get("description") or ""
+            except Exception:
+                desc = ""
+            text = "\n\n".join(x for x in (readme or "", desc) if x)
+            if text:
+                return text, status or 200, None
+            return None, status, err or "GitHub README/description 为空"
+    if platform == "gitee":
+        ref = parse_repo_ref(url)
+        if ref and ref.platform == "gitee" and ref.subkind == "root":
+            repo = (ref.owner, ref.repo)
+            last = None
+            for branch in ("main", "master"):
+                text, status, err = _curl_text(
+                    "https://gitee.com/%s/%s/raw/%s/README.md" % (repo[0], repo[1], branch),
+                    timeout=timeout)
+                if not err:
+                    return text, status, None
+                last = (text, status, err)
+            return last
     text, status, err = fetch_text(url, timeout=timeout)
     if err:
         return None, status, err
@@ -123,9 +117,14 @@ def verify_source(src, timeout=20):
     out.pop("quote_verify_error", None)
     out.pop("web_extract_status", None)
     out.pop("web_error", None)
-    # Web pages are cut at 200000 chars; a post or a caption track is read whole.
-    cut = len(text or "") >= 200000 and not link_kind(src.get("url", ""))
-    out["quote_verified"] = verify_quotes(src.get("quotes") or [], text, truncated=cut)
+    # Web pages are cut at 200000 chars; a post, a caption track and a single
+    # GitHub blob are read whole, so a missing quote there is a hard false.
+    url = src.get("url", "")
+    complete = bool(link_kind(url)) or bool(_github_file(url))
+    cut = len(text or "") >= 200000 and not complete
+    out["quote_verified"] = verify_quotes(
+        src.get("quotes") or [], text, truncated=cut,
+        min_chars_for_false=1 if complete else 300)
     out["quote_verify_chars"] = len(text or "")
     out.update(link_marks(src.get("url", "")))
     return out
