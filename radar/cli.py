@@ -91,13 +91,15 @@ def cmd_run(args):
         warnings.extend(warns)
     if args.verify_quotes:
         if args.web:
-            # enrich_web already fetched and checked quotes for these sources
-            # (the same apply_web path); do not fetch the same page a second time.
+            # Skip only sources where enrich_web already reached a conclusive
+            # true/false verdict. Inconclusive "unknown" results (e.g. truncated
+            # at enrich_web's 20k limit) proceed to verify_sources' 200k check.
             skip = {
                 i for i, src in enumerate(sources)
                 if src.get("platform") in {"web", "docs"}
                 and src.get("web_extracted")
                 and src.get("quote_verified_this_run")
+                and src.get("quote_verified") in {"true", "false"}
                 and not src.get("web_error")
             }
             pending = [src for i, src in enumerate(sources) if i not in skip]
