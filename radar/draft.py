@@ -9,7 +9,8 @@ from .adapters import CLEAR_LICENSES, _curl_json, infer_covers
 from .model import (RadarError, _default_artifact, _default_title, _infer_platform,
                     canonical_url, load_json)
 from .verify import _curl_text, _repo
-from .web import _sentences, detect_license, extract_html, fetch_text
+from .web import (_sentences, detect_license, extract_html, fetch_text,
+                  is_boilerplate_quote, non_boilerplate_text)
 
 
 def _today():
@@ -18,7 +19,7 @@ def _today():
 
 def _candidate_quotes(text, max_quotes=3):
     """Pick clean verbatim body sentences (40-180 chars preferred)."""
-    sents = _sentences(text)
+    sents = [s for s in _sentences(text) if not is_boilerplate_quote(s)]
     preferred = [s for s in sents if 40 <= len(s) <= 180 and not s.endswith("…")]
     pool = preferred or [s for s in sents if len(s) >= 20 and not s.endswith("…")]
     return list(dict.fromkeys(pool))[:max_quotes]
@@ -97,18 +98,26 @@ def _fetch_web_draft(url, timeout=20):
     if err:
         return None, err
     page = extract_html(html, max_chars=200000)
-    full_text = " ".join([page.get("title", ""), page.get("description", ""), page.get("text", "")])
-    lic, lic_status, _ = detect_license(full_text, url=url)
-    body_quotes = _candidate_quotes(page.get("text", ""))
+    raw_body = page.get("verify_text") if "verify_text" in page else page.get("text", "")
+    effective_body = non_boilerplate_text(raw_body)
+    primary_effective = non_boilerplate_text(page.get("text", ""))
+    license_text = " ".join([
+        page.get("title", ""),
+        page.get("description", ""),
+        page.get("license_text") or raw_body,
+    ])
+    lic, lic_status, _ = detect_license(license_text, url=url)
+    body_quotes = _candidate_quotes(primary_effective) or _candidate_quotes(effective_body)
     return {
         "title": page.get("title") or _default_title(url),
         "stars": None,
         "license": lic,
         "license_status": lic_status,
-        "evidence_level": "docs" if len(page.get("text", "")) >= 300 else "metadata",
-        "text": full_text,
+        "evidence_level": "docs" if len(effective_body) >= 300 else "metadata",
+        "text": effective_body,
         "quotes": body_quotes,
         "http_status": status,
+        "covers_from_body_only": True,
     }, None
 
 
@@ -126,8 +135,13 @@ def draft_source(url, pack, source_id, covers=None, token=None, gitee_token=None
     if err or not info:
         return None, err or "抓取失败"
 
-    chosen_covers = list(covers) if covers else infer_covers(
-        "%s %s" % (info.get("title", ""), info.get("text", "")[:4000]), pack)
+    if covers:
+        chosen_covers = list(covers)
+    elif info.get("covers_from_body_only"):
+        chosen_covers = infer_covers(info.get("text", "")[:4000], pack)
+    else:
+        chosen_covers = infer_covers(
+            "%s %s" % (info.get("title", ""), info.get("text", "")[:4000]), pack)
     out = {
         "id": source_id,
         "platform": platform,

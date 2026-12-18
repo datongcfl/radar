@@ -31,16 +31,22 @@ def _audit_quotes(source):
 
 def _audit_quote_label(source):
     """Describe ledger provenance without inferring a source's result from run options."""
+    unsupported_fmt = source.get("web_extract_status") == "unsupported_format"
     if not _audit_quotes(source):
+        if unsupported_fmt:
+            return "无有效引文 · 可访问 · 格式不支持自动抽取（请人工阅读或改用 HTML 文档页）"
         return "无有效引文 · 未核验"
     result = source.get("quote_verified")
     method = source.get("quote_verified_by")
     this_run = source.get("quote_verified_this_run")
-    web_error = bool(source.get("web_error"))
+    web_error = bool(source.get("web_error")) and not unsupported_fmt
     # An explicit quote check error is not a result. A stored fetch error and
     # same-run result without separate provenance are ambiguous; show that instead.
-    verify_error = source.get("quote_verify_error") or (method == "web" and this_run is True and web_error)
+    verify_error = (not unsupported_fmt) and (
+        source.get("quote_verify_error") or (method == "web" and this_run is True and web_error))
     if result not in {"true", "false"}:
+        if unsupported_fmt:
+            return "可访问 · 格式不支持自动抽取（请人工阅读或改用 HTML 文档页）"
         if verify_error:
             return "联网核验失败 · 未核验"
         if web_error:
@@ -62,7 +68,13 @@ def _audit_quote_label(source):
     else:
         provenance = "核验方式无法确认"
     outcome = "引文匹配" if result == "true" else "引文不匹配"
-    return "%s · %s%s" % (provenance, outcome, " · 网页读取失败" if web_error else "")
+    if unsupported_fmt:
+        suffix = " · 格式不支持自动抽取（请人工阅读或改用 HTML 页）"
+    elif web_error:
+        suffix = " · 网页读取失败"
+    else:
+        suffix = ""
+    return "%s · %s%s" % (provenance, outcome, suffix)
 
 
 def render_audit_html(pack, sources, coverage, state):
@@ -478,7 +490,8 @@ def render_report(pack, sources, coverage, state):
            if isinstance(s.get("stars"), int) and s["stars"] <= 50
            and len(covered_by.get(s["id"], set())) >= 2]
     issues = [s for s in sources if s.get("access_status") != "public"
-              or s.get("license_status") != "clear"]
+              or s.get("license_status") != "clear"
+              or s.get("web_extract_status") == "unsupported_format"]
     lines = [
         "# %s · 雷达运行报告" % state.get("title", pack["title"]),
         "",
@@ -519,9 +532,14 @@ def render_report(pack, sources, coverage, state):
     lines.extend(["", "## 访问/许可需要注意", ""])
     if issues:
         for s in issues:
-            lines.append("- `%s` access=%s, license_status=%s：%s" % (
-                s["id"], s.get("access_status"), s.get("license_status"),
-                s.get("limitations", "") or "需人工复核"))
+            if s.get("web_extract_status") == "unsupported_format":
+                lines.append("- `%s` access=%s, format=unsupported, license_status=%s：%s（请人工阅读原文件或替换为 HTML 文档页）" % (
+                    s["id"], s.get("access_status"), s.get("license_status"),
+                    s.get("web_error") or s.get("quote_verify_error") or s.get("limitations", "") or "格式不支持自动抽取"))
+            else:
+                lines.append("- `%s` access=%s, license_status=%s：%s" % (
+                    s["id"], s.get("access_status"), s.get("license_status"),
+                    s.get("limitations", "") or "需人工复核"))
     else:
         lines.append("- 本次来源均为 public + clear。")
     singles = [r for r in coverage["modules"] + coverage["subsystems"] if r.get("single_source")]
