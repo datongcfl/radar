@@ -370,6 +370,17 @@ def _clean_blocks(chunks):
     return "\n\n".join(lines)
 
 
+def _split_raw_sentences(block):
+    """Split a single block into raw sentences without length filtering or truncation."""
+    out = []
+    for chunk in re.split(r"(?<=[。！？])", block or ""):
+        for part in re.split(r"(?<=[.!?])\s+", chunk):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
+
+
 def _sentences(text):
     """Split block-by-block so headings/table rows never glue into one sentence."""
     out = []
@@ -377,14 +388,12 @@ def _sentences(text):
         block = block.strip()
         if len(block) < 12:
             continue
-        for chunk in re.split(r"(?<=[。！？])", block):
-            for part in re.split(r"(?<=[.!?])\s+", chunk):
-                part = part.strip()
-                if len(part) < 12:
-                    continue
-                if len(part) > 240:
-                    part = part[:240].rstrip() + "…"
-                out.append(part)
+        for part in _split_raw_sentences(block):
+            if len(part) < 12:
+                continue
+            if len(part) > 240:
+                part = part[:240].rstrip() + "…"
+            out.append(part)
     return out
 
 
@@ -403,13 +412,13 @@ def is_boilerplate_quote(sentence):
 
 
 def non_boilerplate_text(text):
-    """Drop boilerplate/CTA sentences from block-separated text without touching normal content."""
+    """Drop boilerplate/CTA sentences from block-separated text without truncating real content."""
     kept_blocks = []
     for block in re.split(r"\r?\n[ \t]*\r?\n+", text or ""):
         block = block.strip()
         if not block:
             continue
-        sents = _sentences(block)
+        sents = _split_raw_sentences(block)
         if sents:
             kept_sents = [s for s in sents if not is_boilerplate_quote(s)]
             if kept_sents:
@@ -673,6 +682,7 @@ def apply_web(source, page, status=200):
             old, verify_body, truncated=verify_trunc)
         out["quote_verified_by"] = "web"
         out["quote_verified_this_run"] = True
+        out.pop("quote_verify_error", None)
     else:
         # Extracted candidate quotes must not self-certify as verified evidence.
         out["quote_verified"] = "unknown"
@@ -682,6 +692,8 @@ def apply_web(source, page, status=200):
             out["quote_source"] = "web_extract"
     out["web_text_chars"] = len(page.get("text", ""))
     out["web_extracted"] = True
+    out.pop("web_extract_status", None)
+    out.pop("web_error", None)
     out["last_seen"] = _now()
     out["http_status"] = status
     if status == 200:
@@ -743,6 +755,7 @@ def enrich_web(sources, limit=5, timeout=20, respect_robots=False):
         if respect_robots and not robots_allowed(src.get("url", ""), timeout=timeout):
             item = dict(src)
             item["web_error"] = "robots.txt disallowed"
+            item.pop("web_extract_status", None)
             warnings.append("%s: robots.txt disallowed" % src.get("id"))
             out.append(item)
             count += 1
@@ -756,6 +769,7 @@ def enrich_web(sources, limit=5, timeout=20, respect_robots=False):
                 item["access_status"] = "public"
                 item["web_extract_status"] = "unsupported_format"
             else:
+                item.pop("web_extract_status", None)
                 item["access_status"] = {401: "login_required", 403: "blocked",
                                          404: "deleted"}.get(status, "unreachable")
             warnings.append("%s: %s" % (src.get("id"), err[:160]))

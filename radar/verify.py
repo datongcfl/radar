@@ -107,7 +107,12 @@ def verify_source(src, timeout=20):
             out["http_status"] = status
             out["access_status"] = "public"
             out["web_extract_status"] = "unsupported_format"
+        else:
+            out.pop("web_extract_status", None)
         return out
+    out.pop("quote_verify_error", None)
+    out.pop("web_extract_status", None)
+    out.pop("web_error", None)
     out["quote_verified"] = verify_quotes(
         src.get("quotes") or [], text, truncated=(len(text or "") >= 200000))
     out["quote_verify_chars"] = len(text or "")
