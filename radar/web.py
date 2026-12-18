@@ -285,20 +285,25 @@ _FORM_CONTROL_TAGS = frozenset({"input", "textarea", "select", "button", "label"
 _FORM_REGION_TAGS = frozenset({"nav", "header", "footer", "aside"})
 
 
-_SEARCH_HINT_RE = re.compile(r"search|query|keyword|搜索|检索|查找", re.I)
+# "search" must start a word: "research newsletter" is not a search field.
+_SEARCH_HINT_RE = re.compile(r"(?<![a-z])(?:search|query|keyword)|搜索|检索|查找", re.I)
 _SEARCH_FIELD_NAMES = frozenset({"q", "s", "kw", "wd", "k"})
+_SEARCH_TEXT_TYPES = frozenset({"", "text", "search"})
 _NON_SUBMIT_TYPES = frozenset({"hidden", "button", "reset"})
 
 
 def _is_search_field(tag, attrs):
+    """Only a free-text input can be a search box; email/tel/password etc. never are."""
     if tag != "input":
         return False
-    if (attrs.get("type") or "").strip().lower() == "search":
+    kind = (attrs.get("type") or "").strip().lower()
+    if kind == "search":
         return True
+    if kind not in _SEARCH_TEXT_TYPES:
+        return False
     if (attrs.get("name") or "").strip().lower() in _SEARCH_FIELD_NAMES:
         return True
-    hints = " ".join(str(attrs.get(k) or "") for k in
-                     ("name", "id", "class", "placeholder", "aria-label", "title"))
+    hints = " ".join(str(attrs.get(k) or "") for k in ("name", "id", "placeholder", "aria-label"))
     return bool(_SEARCH_HINT_RE.search(hints))
 
 
@@ -310,8 +315,10 @@ class _FormScanner(HTMLParser):
     type=button/reset). A control placed outside the form but tied to it with a
     form="id" attribute also counts. A control belongs to its form wherever it sits, including
     a submit button in the form's own <footer>. The single exception is a
-    self-contained site-search widget: controls inside a nav/header/footer/aside
-    region that holds a search field are not counted.
+    self-contained site-search widget: a search field itself never counts, and
+    the buttons/labels beside it are not counted only when every data field in
+    that nav/header/footer/aside region is a search field. One e-mail (or any
+    other business) field in the region makes all its non-search controls count.
     Any real sign-up, search or contact form therefore stays boilerplate.
     Known limit: an untyped <button> (HTML default is submit) inside a document,
     e.g. a print button, makes the form count as real and the page is not read.
@@ -319,7 +326,7 @@ class _FormScanner(HTMLParser):
 
     def __init__(self):
         super().__init__()
-        # entries: ["form", index] | ["region", {"control": bool, "search": bool}] | [tag, None]
+        # entries: ["form", index] | ["region", {"control", "search", "field"}] | [tag, None]
         self.stack = []
         self.count = 0
         self.has_control = set()
@@ -340,7 +347,7 @@ class _FormScanner(HTMLParser):
         """Pop entries k.. ; a region without a search field passes its controls up."""
         for m in range(len(self.stack) - 1, k - 1, -1):
             kind, data = self.stack[m]
-            if kind == "region" and data["control"] and not data["search"]:
+            if kind == "region" and data["control"] and (data["field"] or not data["search"]):
                 self._attribute(m)
         del self.stack[k:]
 
@@ -353,12 +360,20 @@ class _FormScanner(HTMLParser):
             if counts and target:
                 self.remote_controls.add(target)
             elif counts:
+                region = next((e[1] for e in reversed(self.stack) if e[0] == "region"), None)
                 if _is_search_field(tag, attrs):
-                    for entry in reversed(self.stack):
-                        if entry[0] == "region":
-                            entry[1]["search"] = True
-                            break
-                self._attribute(len(self.stack))
+                    # The search box itself is never charged to a form. Outside any
+                    # region it is still a control of the form it sits in.
+                    if region is not None:
+                        region["search"] = True
+                    else:
+                        self._attribute(len(self.stack))
+                else:
+                    if region is not None and tag in ("input", "textarea", "select"):
+                        is_submit = tag == "input" and kind in ("submit", "image")
+                        if not is_submit:
+                            region["field"] = True
+                    self._attribute(len(self.stack))
         if tag in _VOID_TAGS:
             return
         if tag == "form":
@@ -367,7 +382,7 @@ class _FormScanner(HTMLParser):
                 self.form_ids.setdefault(attrs["id"].strip(), self.count)
             self.count += 1
         elif tag in _FORM_REGION_TAGS:
-            self.stack.append(["region", {"control": False, "search": False}])
+            self.stack.append(["region", {"control": False, "search": False, "field": False}])
         else:
             self.stack.append([tag, None])
 

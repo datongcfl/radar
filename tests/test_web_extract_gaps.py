@@ -257,6 +257,38 @@ class ReviewRound2(unittest.TestCase):
         self._assert_no_evidence(
             "<html><body><form><label for='e'>%s</label></form></body></html>" % self.FORM_PITCH)
 
+    def _subscribe_footer(self, controls):
+        return ("<html><body><form action='/subscribe'><h2>Newsletter</h2><p>%s</p><footer>%s</footer></form>"
+                "</body></html>" % (self.FORM_PITCH, controls))
+
+    def test_email_field_labelled_research_newsletter_is_not_a_search_box(self):
+        self._assert_no_evidence(self._subscribe_footer(
+            "<input type='email' aria-label='Email for research newsletter'><button type='submit'>Subscribe</button>"))
+
+    def test_text_field_labelled_research_is_not_a_search_box(self):
+        self._assert_no_evidence(self._subscribe_footer(
+            "<input type='text' name='research_email' placeholder='Your research email'><button>Subscribe</button>"))
+
+    def test_explicit_email_type_wins_over_search_like_name(self):
+        self._assert_no_evidence(self._subscribe_footer(
+            "<input type='email' name='q' placeholder='search updates by email'><button>Subscribe</button>"))
+
+    def test_search_box_beside_email_field_does_not_excuse_the_subscription(self):
+        self._assert_no_evidence(self._subscribe_footer(
+            "<input type='search' name='q'><input type='email' name='email'><button type='submit'>Subscribe</button>"))
+
+    def test_search_box_beside_select_or_textarea_does_not_excuse_the_form(self):
+        for field in ("<select name='plan'><option>Pro</option></select>", "<textarea name='msg'></textarea>",
+                      "<input type='checkbox' name='agree'>"):
+            with self.subTest(field=field):
+                self._assert_no_evidence(self._subscribe_footer(
+                    "<input type='search' name='q'>%s<button>Send</button>" % field))
+
+    def test_search_box_in_form_body_outside_any_region_still_counts(self):
+        self._assert_no_evidence(
+            "<html><body><form><p>%s</p><input type='search' name='q'><button>Go</button></form></body></html>"
+            % self.FORM_PITCH)
+
     def _callout_cases(self):
         short_main = "<p>客房状态分为在住、预抵、待打扫、空净和维修五种，前台每班都要核对。</p>"
         long_main = "<p>%s</p>" % BODY
