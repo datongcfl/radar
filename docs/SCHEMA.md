@@ -29,8 +29,14 @@ JSON Schema 使用 draft 2020-12，只作为契约文档；运行时不依赖第
 
 ### state
 
-必需：`schema_version=1`、`run_id`、`title`、`created_at`、`pack`、`pack_version`、`pack_sha256`、`seeds_sha256`、`mode`、`options`、`counts`、`warnings`、`radar_version`、`radar_commit`。  
-`mode=scan` 时额外写 `base` / `since`。
+`state.json` 有两种不同用途的文件，不要混用：
+
+- **run/scan 产物** `run/state.json`（受 `schemas/state.schema.json` 约束），14 个必填键：
+  `schema_version=1`、`run_id`、`title`、`created_at`、`pack`、`pack_version`、
+  `pack_sha256`、`seeds_sha256`、`mode`、`options`、`counts`、`warnings`、
+  `radar_version`、`radar_commit`。`mode=scan` 时额外写 `base` / `since`。
+- **claims 产物** `claims/state.json`（`radar claims` 输出目录里的元数据，7 个键，不套用 `schemas/state.schema.json`）：
+  `schema_version`、`run`、`pack`、`created_at`、`radar_version`、`claims_sha256`、`count`。
 
 ## 兼容规则
 

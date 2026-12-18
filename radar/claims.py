@@ -2,11 +2,9 @@
 from __future__ import annotations
 
 import csv
-import json
 from pathlib import Path
-from urllib.parse import urlsplit
 
-from .model import (LEVELS, RadarError, is_caption_source, level_for_source, load_json,
+from .model import (LEVELS, RadarError, is_caption_source, level_for_source,
                     source_host, valid_quotes, write_json)
 
 LEVEL_BASE = {"strong": 0.80, "evidence": 0.60, "mention": 0.30, "none": 0.0}

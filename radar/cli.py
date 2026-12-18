@@ -64,7 +64,8 @@ def cmd_run(args):
     if args.github:
         got, warns = collect_github(pack, limit_per_query=args.limit,
                                     max_queries=args.max_queries,
-                                    token=os.environ.get("GITHUB_TOKEN"))
+                                    token=os.environ.get("GITHUB_TOKEN"),
+                                    sort=args.github_sort)
         sources.extend(got)
         warnings.extend(warns)
     if args.gitee:
@@ -136,7 +137,8 @@ def cmd_run(args):
                     "web_limit": args.web_limit, "respect_robots": bool(args.respect_robots),
                     "require_web_verify": bool(args.require_web_verify),
                     "verify_quotes": bool(args.verify_quotes), "limit": args.limit,
-                    "max_queries": args.max_queries, "strict": bool(args.strict)},
+                    "max_queries": args.max_queries, "github_sort": args.github_sort,
+                    "strict": bool(args.strict)},
         "counts": {"sources": len(sources), "modules": len(coverage["modules"]),
                    "subsystems": len(coverage["subsystems"])},
         "warnings": warnings,
@@ -281,6 +283,8 @@ def build_parser():
         p.add_argument("--verify-timeout", type=int, default=20)
         p.add_argument("--limit", type=int, default=3)
         p.add_argument("--max-queries", type=int, default=3)
+        p.add_argument("--github-sort", choices=("updated", "best-match"), default="updated",
+                       help="GitHub 搜索排序：updated（默认）或 best-match（均不按星数排序）")
         p.add_argument("--strict", action="store_true", help="要求 v0.1 的完整 12 字段")
 
     r = sub.add_parser("run", help="跑一次雷达")

@@ -46,6 +46,15 @@ class TestFetchUnified(unittest.TestCase):
                 self.assertIsNotNone(err, bad)
         run.assert_not_called()
 
+    def test_fetch_one_rejects_non_http_before_unified_request(self):
+        with mock.patch("radar.fetch.safe_curl_request",
+                        side_effect=AssertionError("unified request called")) as req:
+            status, headers, digest, err = fetch_one("file:///etc/passwd")
+        self.assertEqual(status, 0)
+        self.assertIsNone(digest)
+        self.assertIn("非 http(s)", err)
+        req.assert_not_called()
+
     def test_fetch_one_public_redirect_to_private_is_blocked(self):
         calls = []
 

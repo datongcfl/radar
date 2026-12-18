@@ -659,7 +659,8 @@ class TestGitee(unittest.TestCase):
         ]
         with mock.patch("radar.adapters._curl_json", side_effect=gh_responses):
             got, warns = collect_github(pack, limit_per_query=2, max_queries=3)
-        self.assertEqual(warns, [])
+        self.assertEqual(len(warns), 3)
+        self.assertIn("过滤 1 条", warns[0])
         self.assertEqual([g["id"] for g in got], ["GH-001", "GH-002", "GH-003"])
         self.assertEqual(got[1]["license_status"], "needs_review")
 
@@ -676,7 +677,8 @@ class TestGitee(unittest.TestCase):
         gt_pack["source_map"] = {"gitee": ["q1", "q2", "q3"]}
         with mock.patch("radar.adapters._curl_json", side_effect=gt_responses):
             got_gt, warns_gt = collect_gitee(gt_pack, limit_per_query=2, max_queries=3, token="tok")
-        self.assertEqual(warns_gt, [])
+        self.assertEqual(len(warns_gt), 3)
+        self.assertIn("过滤 1 条", warns_gt[0])
         self.assertEqual([g["id"] for g in got_gt], ["GT-001", "GT-002", "GT-003"])
 
 

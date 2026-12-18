@@ -45,21 +45,27 @@ def infer_covers(text, pack, limit=6):
     return hits[:limit]
 
 
-def github_search(query, pack, limit=3, token=None, id_offset=0):
+def github_search(query, pack, limit=3, token=None, id_offset=0, sort="updated"):
     url = ("https://api.github.com/search/repositories?q="
-           + urllib.parse.quote(query)
-           + "&sort=updated&order=desc&per_page=%d" % max(1, min(limit, 10)))
+           + urllib.parse.quote(query))
+    if sort == "best-match":
+        url += "&per_page=%d" % max(1, min(limit, 10))
+    else:
+        url += "&sort=updated&order=desc&per_page=%d" % max(1, min(limit, 10))
     data, err = _curl_json(url, token)
     if err:
         return [], "GitHub 查询失败: %s" % err
     if not isinstance(data, dict) or "items" not in data:
         return [], "GitHub 返回异常: %s" % str(data)[:200]
     out = []
-    for item in data.get("items", []):
+    items = data.get("items", [])
+    filtered = 0
+    for item in items:
         desc = item.get("description") or ""
         text = " ".join([item.get("full_name", ""), desc] + list(item.get("topics") or []))
         covers = infer_covers(text, pack)
         if not covers:
+            filtered += 1
             continue
         lic = (item.get("license") or {}).get("spdx_id") or "unknown"
         out.append({
@@ -84,16 +90,20 @@ def github_search(query, pack, limit=3, token=None, id_offset=0):
             "status": "needs_review",
             "why_selected": "GitHub search: %s" % query,
         })
-    return out, None
+    warn = None
+    if filtered:
+        warn = "查询 %s 共返回 %d 条，因描述未命中关键词过滤 %d 条" % (
+            query, len(items), filtered)
+    return out, warn
 
 
-def collect_github(pack, limit_per_query=3, max_queries=3, token=None):
+def collect_github(pack, limit_per_query=3, max_queries=3, token=None, sort="updated"):
     sources, warnings = [], []
     queries = (pack.get("source_map") or {}).get("github", [])[:max_queries]
     offset = 0
     for q in queries:
         got, warn = github_search(q, pack, limit=limit_per_query, token=token,
-                                  id_offset=offset)
+                                  id_offset=offset, sort=sort)
         sources.extend(got)
         offset += len(got)
         if warn:
@@ -148,7 +158,13 @@ def gitee_search(query, pack, limit=3, token=None, id_offset=0):
         return [], "Gitee 返回异常: %s" % msg
     if not isinstance(data, list):
         return [], "Gitee 返回异常: %s" % str(data)[:200]
-    return parse_gitee_items(data, pack, query, id_offset=id_offset), None
+    out = parse_gitee_items(data, pack, query, id_offset=id_offset)
+    filtered = len(data) - len(out)
+    warn = None
+    if filtered:
+        warn = "查询 %s 共返回 %d 条，因描述未命中关键词过滤 %d 条" % (
+            query, len(data), filtered)
+    return out, warn
 
 
 def collect_gitee(pack, limit_per_query=3, max_queries=3, token=None):
