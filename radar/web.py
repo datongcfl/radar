@@ -281,56 +281,108 @@ def _has_cookie_token(cls_val, id_val):
     return False
 
 
-_FORM_CONTROL_TAGS = frozenset({"input", "textarea", "select", "button"})
+_FORM_CONTROL_TAGS = frozenset({"input", "textarea", "select", "button", "label"})
 _FORM_REGION_TAGS = frozenset({"nav", "header", "footer", "aside"})
+
+
+_SEARCH_HINT_RE = re.compile(r"search|query|keyword|搜索|检索|查找", re.I)
+_SEARCH_FIELD_NAMES = frozenset({"q", "s", "kw", "wd", "k"})
+_NON_SUBMIT_TYPES = frozenset({"hidden", "button", "reset"})
+
+
+def _is_search_field(tag, attrs):
+    if tag != "input":
+        return False
+    if (attrs.get("type") or "").strip().lower() == "search":
+        return True
+    if (attrs.get("name") or "").strip().lower() in _SEARCH_FIELD_NAMES:
+        return True
+    hints = " ".join(str(attrs.get(k) or "") for k in
+                     ("name", "id", "class", "placeholder", "aria-label", "title"))
+    return bool(_SEARCH_HINT_RE.search(hints))
 
 
 class _FormScanner(HTMLParser):
     """Find <form> elements that only wrap content (ASP.NET-style page wrapper).
 
-    A form counts as a wrapper only when it holds no visible control of its own
-    (input other than type=hidden, textarea, select, button). Controls inside a
-    nav/header/footer/aside region of the form (a site search box) do not count.
-    Any real sign-up, search or contact form has a visible control, so it is
-    never a wrapper, however much text it carries.
+    A form is a wrapper only when it owns no visible control: input (other than
+    type hidden/button/reset), textarea, select, label, or button (other than
+    type=button/reset). A control placed outside the form but tied to it with a
+    form="id" attribute also counts. A control belongs to its form wherever it sits, including
+    a submit button in the form's own <footer>. The single exception is a
+    self-contained site-search widget: controls inside a nav/header/footer/aside
+    region that holds a search field are not counted.
+    Any real sign-up, search or contact form therefore stays boilerplate.
+    Known limit: an untyped <button> (HTML default is submit) inside a document,
+    e.g. a print button, makes the form count as real and the page is not read.
     """
 
     def __init__(self):
         super().__init__()
-        self.stack = []      # ("form", index) | ("region", None) | ("other", None)
+        # entries: ["form", index] | ["region", {"control": bool, "search": bool}] | [tag, None]
+        self.stack = []
         self.count = 0
         self.has_control = set()
+        self.form_ids = {}        # id -> form index
+        self.remote_controls = set()  # form="id" targets
+
+    def _attribute(self, upto):
+        """Charge a control to enclosing forms, stopping at the nearest region."""
+        for k in range(upto - 1, -1, -1):
+            kind, data = self.stack[k]
+            if kind == "region":
+                data["control"] = True
+                return
+            if kind == "form":
+                self.has_control.add(data)
+
+    def _close(self, k):
+        """Pop entries k.. ; a region without a search field passes its controls up."""
+        for m in range(len(self.stack) - 1, k - 1, -1):
+            kind, data = self.stack[m]
+            if kind == "region" and data["control"] and not data["search"]:
+                self._attribute(m)
+        del self.stack[k:]
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if tag in _FORM_CONTROL_TAGS:
-            if tag == "input" and (attrs.get("type") or "").strip().lower() == "hidden":
-                return
-            for kind, idx in reversed(self.stack):
-                if kind == "region":
-                    break
-                if kind == "form":
-                    self.has_control.add(idx)
-            if tag in ("input",):
-                return
+            kind = (attrs.get("type") or "").strip().lower()
+            counts = not (tag in ("input", "button") and kind in _NON_SUBMIT_TYPES)
+            target = (attrs.get("form") or "").strip()
+            if counts and target:
+                self.remote_controls.add(target)
+            elif counts:
+                if _is_search_field(tag, attrs):
+                    for entry in reversed(self.stack):
+                        if entry[0] == "region":
+                            entry[1]["search"] = True
+                            break
+                self._attribute(len(self.stack))
         if tag in _VOID_TAGS:
             return
         if tag == "form":
-            self.stack.append(("form", self.count))
+            self.stack.append(["form", self.count])
+            if attrs.get("id"):
+                self.form_ids.setdefault(attrs["id"].strip(), self.count)
             self.count += 1
         elif tag in _FORM_REGION_TAGS:
-            self.stack.append(("region", None))
+            self.stack.append(["region", {"control": False, "search": False}])
         else:
-            self.stack.append((tag, None))
+            self.stack.append([tag, None])
 
     def handle_endtag(self, tag):
         want = "form" if tag == "form" else ("region" if tag in _FORM_REGION_TAGS else tag)
-        for i in range(len(self.stack) - 1, -1, -1):
-            if self.stack[i][0] == want:
-                del self.stack[i:]
+        for k in range(len(self.stack) - 1, -1, -1):
+            if self.stack[k][0] == want:
+                self._close(k)
                 break
 
     def wrapper_forms(self):
+        self._close(0)
+        for target in self.remote_controls:
+            if target in self.form_ids:
+                self.has_control.add(self.form_ids[target])
         return frozenset(i for i in range(self.count) if i not in self.has_control)
 
 

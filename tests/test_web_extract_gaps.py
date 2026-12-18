@@ -210,6 +210,53 @@ class ReviewRound2(unittest.TestCase):
         self.assertEqual(verify_quotes([sent], page["verify_text"]), "true")
         self.assertNotIn("BOQ", page["verify_text"])
 
+    DOC_SENT = "Each rack must have two metered power strips on separate circuits."
+
+    def test_submit_button_in_form_footer_keeps_subscribe_page_empty(self):
+        self._assert_no_evidence(
+            "<html><body><form action='/subscribe'><h2>Newsletter</h2><p>%s</p>"
+            "<footer><button type='submit'>Subscribe</button></footer></form></body></html>" % self.FORM_PITCH)
+
+    def test_field_and_submit_in_form_footer_keep_subscribe_page_empty(self):
+        self._assert_no_evidence(
+            "<html><body><form><p>%s</p><footer><input type='email' name='email'>"
+            "<input type='submit' value='Join'></footer></form></body></html>" % self.FORM_PITCH)
+
+    def test_unclosed_footer_with_submit_still_counts(self):
+        self._assert_no_evidence(
+            "<html><body><form><p>%s</p><footer><button>Subscribe</button></body></html>" % self.FORM_PITCH)
+
+    def test_site_search_in_document_header_still_allows_reading(self):
+        for field in ("<input type='search' name='term'>", "<input type='text' name='q'>",
+                      "<input type='text' placeholder='搜索文档'>"):
+            with self.subTest(field=field):
+                html = ("<html><body><form id='form1'><header>%s<button type='submit'>Go</button></header>"
+                        "<div><p>%s</p></div></form></body></html>" % (field, self.DOC_SENT))
+                page = extract_html(html)
+                self.assertEqual(verify_quotes([self.DOC_SENT], page["verify_text"]), "true")
+                self.assertIn(self.DOC_SENT, page["quotes"])
+
+    def test_typed_print_button_in_document_does_not_block_reading(self):
+        html = ("<html><body><form id='form1'><div><p>%s</p><button type='button' onclick='print()'>Print</button>"
+                "<input type='button' value='Top'></div></form></body></html>" % self.DOC_SENT)
+        page = extract_html(html)
+        self.assertEqual(verify_quotes([self.DOC_SENT], page["verify_text"]), "true")
+
+    def test_untyped_button_in_document_blocks_reading_known_limit(self):
+        # HTML default for <button> is submit, so the form is treated as a real form.
+        html = ("<html><body><form id='form1'><div><p>%s</p><button>Print</button></div></form></body></html>"
+                % self.DOC_SENT)
+        self.assertEqual(extract_html(html)["quotes"], [])
+
+    def test_submit_button_outside_form_tied_by_form_attribute(self):
+        self._assert_no_evidence(
+            "<html><body><form id='sub'><p>%s</p></form>"
+            "<button type='submit' form='sub'>Subscribe</button></body></html>" % self.FORM_PITCH)
+
+    def test_label_alone_marks_a_real_form(self):
+        self._assert_no_evidence(
+            "<html><body><form><label for='e'>%s</label></form></body></html>" % self.FORM_PITCH)
+
     def _callout_cases(self):
         short_main = "<p>客房状态分为在住、预抵、待打扫、空净和维修五种，前台每班都要核对。</p>"
         long_main = "<p>%s</p>" % BODY

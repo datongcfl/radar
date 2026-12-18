@@ -5,7 +5,7 @@
 - 对 `platform=web/docs` 的已选来源抓公开 HTML；
 - 用 stdlib `html.parser` 提取 title / meta description / 正文 / 短引用；
 - 自动跳过 `<nav>` / `<header>` / `<footer>` / `<aside>` / `<form>` / `aria-hidden="true"` / Cookie 横幅等样板区域，按块级标签与表格行列分隔输出；引文生成优先取 `<main>` / `<article>`，引用核验（`verify_text`）检查全部有效正文块（范围被截断时返回 `unknown`），并禁止跨标题、跨段落拼接引文通过核验；
-- 三个例外：`<main>` / `<article>` 内的 `<aside>` 提示框与文章自带 `<header>` 保留在核验正文里，但在任何页面结构下都不自动选作引文（`quote_text` 不含它们），且各自成块、不能跨区拼句；只有当 `<form>` 之外一个字正文都没有时，才重读页面，并且只放开自身不含可见控件（非 hidden 的 input、textarea、select、button；表单内页眉页脚里的搜索框不算）的 `<form>`，把它当普通容器（其中的导航、页脚、Cookie 横幅照样跳过）；订阅、搜索、联系表单都有控件，永远不贡献引文或覆盖项；`<br>` 只当句内换行（按一个空格），不算分段；
+- 三个例外：`<main>` / `<article>` 内的 `<aside>` 提示框与文章自带 `<header>` 保留在核验正文里，但在任何页面结构下都不自动选作引文（`quote_text` 不含它们），且各自成块、不能跨区拼句；只有当 `<form>` 之外一个字正文都没有时，才重读页面，并且只放开自身不含可见控件的 `<form>`（控件指 input〔hidden/button/reset 除外〕、textarea、select、label、button〔type=button/reset 除外〕；控件放在表单的页眉页脚里、或在表单外用 `form="id"` 关联，都算这个表单的；唯一例外是页眉/页脚/导航/侧栏里自带搜索框的站内搜索小组件）。已知限制：文档正文里没写 type 的 `<button>`（HTML 默认是提交按钮，例如“打印”）会让整页不被读取；控件由脚本后加、静态 HTML 里没有的表单无法识别。放开的 `<form>` 把它当普通容器（其中的导航、页脚、Cookie 横幅照样跳过）；订阅、搜索、联系表单都有控件，永远不贡献引文或覆盖项；`<br>` 只当句内换行（按一个空格），不算分段；
 - 全页仅含导航菜单或 CTA 样板文字时，不回退原文也不触发 `docs`，保持空引文与 `metadata`；
 - 从完整页面文本（含 `<footer>`）里做最小许可提示：MIT、Apache-2.0、GPL、AGPL、LGPL、MPL、BSD、Unlicense、CC0、proprietary；
 - 拦截 PDF（`application/pdf` / `%PDF-`）与二进制响应，保留 `access_status=public` 并标记 `web_extract_status=unsupported_format`，提示人工阅读或改用 HTML 文档页；
