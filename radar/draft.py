@@ -107,7 +107,10 @@ def _fetch_web_draft(url, timeout=20):
         page.get("license_text") or raw_body,
     ])
     lic, lic_status, _ = detect_license(license_text, url=url)
-    body_quotes = _candidate_quotes(primary_effective) or _candidate_quotes(effective_body)
+    # Fallback pool excludes in-article <aside>/<header> callouts: they stay
+    # verifiable (verify_text) but are never auto-picked as quotes.
+    fallback_pool = non_boilerplate_text(page["quote_text"]) if "quote_text" in page else effective_body
+    body_quotes = _candidate_quotes(primary_effective) or _candidate_quotes(fallback_pool)
     return {
         "title": page.get("title") or _default_title(url),
         "stars": None,

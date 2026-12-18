@@ -250,8 +250,10 @@ _BOILERPLATE_ROLES = frozenset({
 })
 _BLOCK_TAGS = frozenset({
     "p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "dt", "dd", "tr",
-    "blockquote", "pre", "section", "article", "main", "div", "br", "hr",
+    "blockquote", "pre", "section", "article", "main", "div", "hr",
     "figcaption", "caption",
+    "aside", "header", "footer", "nav", "form", "ul", "ol", "dl", "table",
+    "figure", "details", "summary", "address",
 })
 _CELL_TAGS = frozenset({"td", "th"})
 _COOKIE_TOKEN_RE = re.compile(
@@ -279,15 +281,151 @@ def _has_cookie_token(cls_val, id_val):
     return False
 
 
-class _Extractor(HTMLParser):
+_FORM_CONTROL_TAGS = frozenset({"input", "textarea", "select", "button", "label"})
+_FORM_REGION_TAGS = frozenset({"nav", "header", "footer", "aside"})
+
+
+# "search" must start a word: "research newsletter" is not a search field.
+_SEARCH_HINT_RE = re.compile(r"(?<![a-z])(?:search|query|keyword)|搜索|检索|查找", re.I)
+_SEARCH_FIELD_NAMES = frozenset({"q", "s", "kw", "wd", "k"})
+_SEARCH_TEXT_TYPES = frozenset({"", "text", "search"})
+_NON_SUBMIT_TYPES = frozenset({"hidden", "button", "reset"})
+
+
+def _is_search_field(tag, attrs):
+    """Only a free-text input can be a search box; email/tel/password etc. never are."""
+    if tag != "input":
+        return False
+    kind = (attrs.get("type") or "").strip().lower()
+    if kind == "search":
+        return True
+    if kind not in _SEARCH_TEXT_TYPES:
+        return False
+    if (attrs.get("name") or "").strip().lower() in _SEARCH_FIELD_NAMES:
+        return True
+    hints = " ".join(str(attrs.get(k) or "") for k in ("name", "id", "placeholder", "aria-label"))
+    return bool(_SEARCH_HINT_RE.search(hints))
+
+
+class _FormScanner(HTMLParser):
+    """Find <form> elements that only wrap content (ASP.NET-style page wrapper).
+
+    A form is a wrapper only when it owns no visible control: input (other than
+    type hidden/button/reset), textarea, select, label, or button (other than
+    type=button/reset). A control belongs to every form it sits in, wherever it
+    sits, including a submit button in the form's own <footer>; a control placed
+    outside the form but tied to it with a form="id" attribute also counts.
+
+    The single exception is a self-contained site-search widget *inside* the
+    form: a nav/header/footer/aside region whose data fields, nested regions
+    included, are all search fields. Its search box, buttons and labels are not
+    counted. One e-mail (or any other business) field anywhere in the region
+    makes every non-search control in it count. A search box that is not inside
+    such a region of the form (a region around the form does not qualify) is an
+    ordinary control of that form.
+    Any real sign-up, search or contact form therefore stays boilerplate.
+    Known limit: an untyped <button> (HTML default is submit) inside a document,
+    e.g. a print button, makes the form count as real and the page is not read.
+    """
+
     def __init__(self):
+        super().__init__()
+        # entries: [tag, data]; data is the form index for "form", a stats dict
+        # {"control", "search", "field"} for a region tag, None otherwise.
+        self.stack = []
+        self.count = 0
+        self.has_control = set()
+        self.form_ids = {}        # id -> form index
+        self.remote_controls = set()  # form="id" targets
+
+    def _charge_forms(self, upto):
+        """Charge the forms above stack[upto], up to the next enclosing region."""
+        for k in range(upto - 1, -1, -1):
+            tag, data = self.stack[k]
+            if tag == "form":
+                self.has_control.add(data)
+            elif tag in _FORM_REGION_TAGS:
+                return  # that region decides for the forms above it
+
+    def _note_control(self, is_search, is_field):
+        """Record one control on every enclosing region; charge forms not shielded by one."""
+        shielded = False
+        for k in range(len(self.stack) - 1, -1, -1):
+            tag, data = self.stack[k]
+            if tag in _FORM_REGION_TAGS:
+                shielded = True
+                if is_search:
+                    data["search"] = True
+                else:
+                    data["control"] = True
+                    if is_field:
+                        data["field"] = True
+            elif tag == "form" and not shielded:
+                self.has_control.add(data)
+
+    def _close(self, k):
+        """Pop entries k.. ; a region that is not a pure search widget charges its forms."""
+        for m in range(len(self.stack) - 1, k - 1, -1):
+            tag, data = self.stack[m]
+            if tag in _FORM_REGION_TAGS and data["control"] and (data["field"] or not data["search"]):
+                self._charge_forms(m)
+        del self.stack[k:]
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag in _FORM_CONTROL_TAGS:
+            kind = (attrs.get("type") or "").strip().lower()
+            counts = not (tag in ("input", "button") and kind in _NON_SUBMIT_TYPES)
+            target = (attrs.get("form") or "").strip()
+            if counts and target:
+                self.remote_controls.add(target)
+            elif counts:
+                is_field = (tag in ("textarea", "select")
+                            or (tag == "input" and kind not in ("submit", "image")))
+                self._note_control(_is_search_field(tag, attrs), is_field)
+        if tag in _VOID_TAGS:
+            return
+        if tag == "form":
+            self.stack.append(["form", self.count])
+            if attrs.get("id"):
+                self.form_ids.setdefault(attrs["id"].strip(), self.count)
+            self.count += 1
+        elif tag in _FORM_REGION_TAGS:
+            self.stack.append([tag, {"control": False, "search": False, "field": False}])
+        else:
+            self.stack.append([tag, None])
+
+    def handle_endtag(self, tag):
+        # Match the real tag name: </header> closes the header and an unclosed
+        # <nav> inside it; a stray </nav> closes nothing. Only </form> ends a form.
+        for k in range(len(self.stack) - 1, -1, -1):
+            if self.stack[k][0] == tag:
+                self._close(k)
+                break
+            if self.stack[k][0] == "form":
+                break
+
+    def wrapper_forms(self):
+        self._close(0)
+        for target in self.remote_controls:
+            if target in self.form_ids:
+                self.has_control.add(self.form_ids[target])
+        return frozenset(i for i in range(self.count) if i not in self.has_control)
+
+
+class _Extractor(HTMLParser):
+    def __init__(self, wrapper_forms=frozenset()):
         super().__init__()
         self.title, self.desc = [], ""
         self.in_title = False
-        self.stack = []  # (tag, hard_skip, boilerplate_skip, is_main)
+        self.wrapper_forms = wrapper_forms
+        self.form_index = 0
+        # (tag, hard_skip, boilerplate_skip, is_main, callout)
+        self.stack = []
         self.raw_chunks = []
-        self.body_chunks = []
-        self.main_chunks = []
+        self.body_chunks = []    # everything verifiable
+        self.quote_chunks = []   # body minus in-article <aside>/<header> callouts
+        self.main_chunks = []    # quote_chunks restricted to <main>/<article>
 
     def _hard_skip(self):
         return any(item[1] for item in self.stack)
@@ -298,14 +436,19 @@ class _Extractor(HTMLParser):
     def _in_main(self):
         return any(item[3] for item in self.stack)
 
+    def _in_callout(self):
+        return any(item[4] for item in self.stack)
+
     def _emit(self, piece):
         if self._hard_skip():
             return
         self.raw_chunks.append(piece)
         if not self._boilerplate_skip():
             self.body_chunks.append(piece)
-            if self._in_main():
-                self.main_chunks.append(piece)
+            if not self._in_callout():
+                self.quote_chunks.append(piece)
+                if self._in_main():
+                    self.main_chunks.append(piece)
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -320,16 +463,32 @@ class _Extractor(HTMLParser):
 
         role = (attrs.get("role") or "").strip().lower()
         hard = tag in _HARD_SKIP_TAGS
-        boilerplate = (
-            tag in _BOILERPLATE_TAGS
-            or role in _BOILERPLATE_ROLES
+        other_boilerplate = (
+            role in _BOILERPLATE_ROLES
             or attrs.get("aria-hidden") == "true"
             or (tag not in ("html", "body", "main", "article")
                 and _has_cookie_token(attrs.get("class"), attrs.get("id")))
         )
+        # An <aside> callout or an article's own <header> inside <main>/<article>
+        # is real content: verifiable, but never an automatic quote candidate.
+        callout = (tag in ("aside", "header") and not other_boilerplate
+                   and self._in_main() and not self._boilerplate_skip())
+        tag_boilerplate = tag in _BOILERPLATE_TAGS and not callout
+        if tag == "form":
+            if self.form_index in self.wrapper_forms:
+                tag_boilerplate = False
+            self.form_index += 1
+        boilerplate = tag_boilerplate or other_boilerplate
         is_main = (tag in ("main", "article") or role == "main") and not hard and not boilerplate
+        if tag == "br":
+            self._emit(" ")
+            return
+        if tag in _BLOCK_TAGS:
+            # Before the push: a skipped or callout block still splits the text
+            # around it, in the streams it is kept out of as well.
+            self._emit("\n")
         if tag not in _VOID_TAGS:
-            self.stack.append((tag, hard, boilerplate, is_main))
+            self.stack.append((tag, hard, boilerplate, is_main, callout))
         if tag in _BLOCK_TAGS:
             self._emit("\n")
         elif tag in _CELL_TAGS:
@@ -345,6 +504,8 @@ class _Extractor(HTMLParser):
             if self.stack[i][0] == tag:
                 del self.stack[i:]
                 break
+        if tag in _BLOCK_TAGS:
+            self._emit("\n")  # after the pop, for the streams the block was kept out of
 
     def handle_data(self, data):
         if self.in_title:
@@ -434,28 +595,51 @@ def extract_html(html, max_chars=20000):
         parser.feed(html or "")
     except Exception:
         pass
+    if not _clean_blocks(parser.body_chunks):
+        # Nothing at all outside <form>: the page may be wrapped whole in one
+        # form (ASP.NET style). Re-read it, opening only forms that hold no
+        # visible control of their own; nav, footer, cookie banners and callouts
+        # inside are still handled as usual. Sign-up, search and contact forms
+        # all have a control, so they stay boilerplate and a form-only page
+        # yields no quotes and no coverage.
+        scanner = _FormScanner()
+        try:
+            scanner.feed(html or "")
+        except Exception:
+            pass
+        wrappers = scanner.wrapper_forms()
+        if wrappers:
+            wrapped = _Extractor(wrapper_forms=wrappers)
+            try:
+                wrapped.feed(html or "")
+            except Exception:
+                pass
+            if _clean_blocks(wrapped.body_chunks):
+                parser = wrapped
     main_text = _clean_blocks(parser.main_chunks)
     body_text = _clean_blocks(parser.body_chunks)
+    quote_text = _clean_blocks(parser.quote_chunks)
     raw_text = _clean_blocks(parser.raw_chunks)
-    chosen = main_text if len(main_text) >= 200 else body_text
+    chosen = main_text if len(main_text) >= 200 else quote_text
     truncated = len(chosen) > max_chars
     text = chosen[:max_chars]
     verify_text = body_text[:max_chars]
     verify_truncated = len(body_text) > max_chars
     license_text = raw_text[:max_chars]
     clean_sents = [s for s in _sentences(text) if not is_boilerplate_quote(s)]
-    if not clean_sents and len(main_text) >= 200 and body_text:
-        clean_sents = [s for s in _sentences(verify_text) if not is_boilerplate_quote(s)]
+    if not clean_sents and len(main_text) >= 200 and quote_text:
+        clean_sents = [s for s in _sentences(quote_text[:max_chars]) if not is_boilerplate_quote(s)]
     preferred = [s for s in clean_sents if 20 <= len(s) <= 220 and not s.endswith("…")]
     pool = preferred or clean_sents
     quotes = list(dict.fromkeys(pool))[:3]
     desc = parser.desc.strip()
-    if (not quotes and non_boilerplate_text(body_text)
+    if (not quotes and non_boilerplate_text(quote_text)
             and len(desc) >= 20 and not is_boilerplate_quote(desc)):
         quotes.append(desc[:240])
     return {"title": re.sub(r"\s+", " ", " ".join(parser.title)).strip(),
             "description": desc, "text": text,
             "verify_text": verify_text,
+            "quote_text": quote_text[:max_chars],
             "verify_truncated": verify_truncated,
             "license_text": license_text,
             "truncated": truncated,
